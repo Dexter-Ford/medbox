@@ -111,7 +111,15 @@ void handleCapture() {
 // ถ่ายภาพแล้วส่งไป backend เพื่อตรวจใบหน้า
 void handleVerify() {
   if (!camOk) { sendJson(503, "{\"match\":false,\"reason\":\"camera not ready\"}"); return; }
+
+#if USE_FLASH_LED
+  digitalWrite(FLASH_LED_PIN, HIGH);
+  delay(120);                     // ให้กล้องปรับแสงก่อนถ่าย
+#endif
   camera_fb_t *fb = esp_camera_fb_get();
+#if USE_FLASH_LED
+  digitalWrite(FLASH_LED_PIN, LOW);
+#endif
   if (!fb) { sendJson(503, "{\"match\":false,\"reason\":\"capture failed\"}"); return; }
 
   if (strlen(FACE_API_URL) == 0) {
@@ -164,6 +172,9 @@ void setup() {
     Serial.printf("[WiFi] IP=%s\n", WiFi.localIP().toString().c_str());
   } else {
     Serial.println("[WiFi] ต่อไม่ติด");
+    if (strcmp(WIFI_SSID, "YOUR_WIFI_SSID") == 0) {
+      Serial.println("[WiFi] !! ยังไม่ได้ตั้งค่า SSID/PASSWORD — แก้ใน secrets.h");
+    }
   }
 
   server.on("/ping", handlePing);
