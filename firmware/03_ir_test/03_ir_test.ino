@@ -158,6 +158,7 @@ void setup() {
   if (present) {
     Serial.println(F("  !! ถ้าไม่มีอะไรอยู่หน้าเซนเซอร์ = ผิดปกติ ให้ตรวจ:"));
     Serial.println(F("     ไฟเลี้ยงไม่พอ (3.3V -> ลอง 5V+divider) / trimpot / สาย OUT ช็อต GND"));
+    Serial.println(F("     ถอดสาย OUT ออกจาก D7 แล้วยังขึ้น OUT=0 -> ปัญหาที่ขา D7/สาย ไม่ใช่เซนเซอร์"));
   }
   Serial.println(F("  >>> เอามือบังหน้าเซนเซอร์ 3-5 ซม. แล้วปล่อย สลับกัน 2-3 ครั้ง"));
   menu();
