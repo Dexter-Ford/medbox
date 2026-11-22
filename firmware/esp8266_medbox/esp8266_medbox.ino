@@ -80,7 +80,14 @@ int32_t  dayKeyOf(const DateTime &d) { return (int32_t)d.year() * 10000 + d.mont
 // BUZZER_ACTIVE_LOW = 0 : ดังเมื่อขา HIGH (ใช้ tone())
 // BUZZER_ACTIVE_LOW = 1 : โมดูล trigger ด้วย LOW -> ตอนเงียบต้องขับ D8 เป็น HIGH
 //                          (tone() ยังใช้ได้ เพราะขาจะสลับ HIGH/LOW = โมดูลดังเป็นจังหวะ)
+// ★ เรียกซ้ำได้ปลอดภัย: จำสถานะไว้ เรียก tone()/noTone() เฉพาะตอนเปลี่ยนสถานะ
+//   (เดิมเรียก tone() ทุก loop ทำให้ waveform รีสตาร์ทตลอด -> เสียงเพี้ยน/กระตุก เหมือน "เสียงเปลี่ยน")
 void buzzer(bool on) {
+  static bool last = false;
+  static bool known = false;
+  if (known && on == last) return;
+  known = true;
+  last = on;
 #if BUZZER_ACTIVE_LOW
   if (on) {
     pinMode(PIN_BUZZER, OUTPUT);
@@ -123,6 +130,7 @@ bool     irSilenced  = false;   // ปิดเสียงเตือนเพ
 bool     irDisabled  = false;   // เซนเซอร์ค้าง LOW ผิดปกติ -> ปิดฟังก์ชันปิดเสียง (กันเสียงเงียบตลอด)
 uint32_t irLowSinceMs = 0;      // เวลาที่เริ่มอ่าน LOW ต่อเนื่อง (ใช้ตรวจจับค้าง)
 uint32_t irRearmMs   = 0;       // เวลาที่คนเดินออก (ไว้หน่วงก่อนกลับมาเตือน)
+uint32_t irSilencedMs = 0;      // เวลาที่เริ่มปิดเสียงด้วย IR (ใช้กับ IR_SILENCE_LATCH)
 uint32_t lastIrLogMs = 0;
 
 // อ่านค่าดิบของขา IR (รองรับทั้ง D7 = digital และ A0 = analog)
@@ -177,6 +185,7 @@ void irSilenceAlarm() {
   if (irSilenced) return;
   if (irDisabled) return;          // เซนเซอร์ค้างอยู่ -> ไม่ใช้ปิดเสียง
   irSilenced = true;
+  irSilencedMs = millis();
   irRearmMs = 0;
   buzzer(false);
   digitalWrite(PIN_LED, LOW);
@@ -185,6 +194,8 @@ void irSilenceAlarm() {
   String msg = "👤 ตรวจพบผู้ใช้อยู่หน้ากล่อง -> ปิดเสียงเตือนชั่วคราว";
   if (activeSlot >= 0) msg += String("\nมื้อยา: ") + doseSchedule[activeSlot].label;
   msg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute());
+  msg += IR_SILENCE_LATCH ? "\n(เสียงจะไม่กลับมาดังเอง — กด \"รับยา\" เพื่อบันทึกการกิน)"
+                          : "\n(ถอยออกจากกล่อง 5 วิ เสียงจะกลับมาเตือน)";
   msg += "\nกดปุ่ม \"รับยา\" เมื่อกินยาแล้ว";
   tgSend(msg);
   logEvent("ir_present", msg);
@@ -195,12 +206,13 @@ void irSilenceAlarm() {
 void irResumeAlarm() {
   if (!irSilenced) return;
   irSilenced = false;
+  irSilencedMs = 0;
   irRearmMs = 0;
   if (state == ST_WAIT_RESPONSE) {
     buzzer(true);
     lastRemindMs = millis();      // เริ่มนับเตือนซ้ำใหม่ ไม่ให้ยิง Telegram ทันที
-    Serial.println("[IR] คนเดินออกแล้ว -> กลับมาเตือนต่อ");
-    logEvent("ir_absent", "ไม่พบคนหน้ากล่อง กลับมาเปิดเสียงเตือน");
+    Serial.println("[IR] กลับมาเปิดเสียงเตือนอีกครั้ง");
+    logEvent("ir_absent", "กลับมาเปิดเสียงเตือน (เซนเซอร์ไม่เห็นคนแล้ว / ครบเวลาปิดเสียง)");
   }
   updateDisplay();
 }
@@ -246,11 +258,27 @@ void handleIr() {
       logEvent("ir_present", "ตรวจพบผู้ใช้หน้ากล่อง (ไม่ได้อยู่ในช่วงเตือน)");
     }
   } else if (!irPresent && was) {
-    if (irSilenced && state == ST_WAIT_RESPONSE) irRearmMs = millis();
-    else logEvent("ir_absent", "ไม่พบผู้ใช้หน้ากล่องแล้ว");
+    if (IR_SILENCE_LATCH) {
+      // ล็อกไว้: ถอยมือแล้วก็ไม่กลับมาเตือนเอง (ต้องกด "รับยา"/"snooze" เท่านั้น)
+      if (irSilenced) logEvent("ir_absent", "ถอยมือแล้ว แต่ยังปิดเสียงค้างไว้ (latch) — รอผู้ใช้กดรับยา");
+      else            logEvent("ir_absent", "ไม่พบผู้ใช้หน้ากล่องแล้ว");
+    } else {
+      if (irSilenced && state == ST_WAIT_RESPONSE) irRearmMs = millis();
+      else logEvent("ir_absent", "ไม่พบผู้ใช้หน้ากล่องแล้ว");
+    }
   }
 
-  if (irRearmMs && millis() - irRearmMs >= IR_REARM_MS) irResumeAlarm();
+  if (IR_SILENCE_LATCH) {
+    // กันลืม: ถ้าเงียบค้างนานเกิน IR_LATCH_MAX_MS โดยไม่มีใครกดรับยา -> เตือนกลับมา (0 = ไม่จำกัด)
+    if (irSilenced && (IR_LATCH_MAX_MS) > 0 && state == ST_WAIT_RESPONSE &&
+        millis() - irSilencedMs >= (unsigned long)(IR_LATCH_MAX_MS)) {
+      Serial.println("[IR] ปิดเสียงค้างเกินกำหนด -> กลับมาเตือนอีกครั้ง");
+      logEvent("ir_latch_timeout", "ปิดเสียงด้วย IR ค้างเกินกำหนด กลับมาเตือนอีกครั้ง");
+      irResumeAlarm();
+    }
+  } else {
+    if (irRearmMs && millis() - irRearmMs >= IR_REARM_MS) irResumeAlarm();
+  }
 
   // กันเหนียว: ถ้าอยู่นิ่ง ๆ หน้ากล่องนาน ๆ ให้ปิดเสียงซ้ำ (กรณีมีคนกด reset/ไฟกระพริบ)
   if (irPresent && irSilenced && state == ST_WAIT_RESPONSE &&
@@ -313,7 +341,8 @@ String statusText() {
   s += "\nวันนี้: กิน " + String(takenToday) + " | ข้าม " + String(missedToday) +
        " | เลื่อน " + String(snoozeToday);
   s += "\nWiFi: " + String(wifiOk ? "ออนไลน์" : "ออฟไลน์");
-  s += "\nIR: " + String(irSilenced ? "ปิดเสียงอยู่ (มีคนหน้าเครื่อง)"
+  s += "\nIR: " + String(irSilenced ? (IR_SILENCE_LATCH ? "ปิดเสียงแล้ว (ค้าง รอกดรับยา)"
+                                                        : "ปิดเสียงอยู่ (มีคนหน้าเครื่อง)")
                                    : (IR_ENABLED ? "พร้อม" : "ปิดใช้"));
   s += "\nโหมดเดโม: " + String(DEMO_MODE ? "เปิด" : "ปิด");
   uint16_t nowMin = minutesOfDay(t);
@@ -678,6 +707,7 @@ void handleSnoozePressed() {
   activeSlot = -1;
   state = ST_IDLE;
   irSilenced = false;
+  irSilencedMs = 0;
   irRearmMs = 0;
   updateDisplay();
 }
@@ -752,6 +782,7 @@ void markTaken(bool viaFace) {
   activeSlot = -1;
   state = ST_IDLE;
   irSilenced = false;
+  irSilencedMs = 0;
   irRearmMs = 0;
   checkLowStock();
   updateDisplay();
@@ -773,6 +804,7 @@ void markMissed() {
   activeSlot = -1;
   state = ST_IDLE;
   irSilenced = false;
+  irSilencedMs = 0;
   irRearmMs = 0;
   checkLowStock();
   updateDisplay();
