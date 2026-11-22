@@ -136,7 +136,11 @@ uint32_t lastIrLogMs = 0;
 // อ่านค่าดิบของขา IR (รองรับทั้ง D7 = digital และ A0 = analog)
 int irReadRaw() {
 #if IR_USE_ANALOG
-  return (analogRead(PIN_IR_SENSOR) > IR_ANALOG_THRESHOLD) ? HIGH : LOW;
+  int a = analogRead(PIN_IR_SENSOR);
+  // hysteresis: ตอน "ไม่มีคน" ต้องมืดลงชัด ๆ กว่าจะนับว่ามีคน / ตอน "มีคน" ต้องสว่างขึ้นชัด ๆ กว่าจะนับว่าว่าง
+  // (กันค่าที่แกว่งรอบ threshold ทำให้ irPresent สลับไปมา -> เสียงกระตุก + log ถี่)
+  int th = IR_ANALOG_THRESHOLD + (irPresent ? IR_ANALOG_HYST : -IR_ANALOG_HYST);
+  return (a > th) ? HIGH : LOW;
 #else
   return digitalRead(PIN_IR_SENSOR);
 #endif
@@ -1059,11 +1063,15 @@ void setup() {
   if (!rtcTimeValid(n)) bootMsg += "\n⚠️ เวลายังไม่ถูก (รอ NTP)";
   if (wifiOk) tgSend(bootMsg);
   logEvent("boot", "อุปกรณ์เริ่มทำงาน");
+  Serial.printf("[BOOT] reset reason: %s\n", ESP.getResetReason().c_str());
   Serial.printf("[READY] heap=%u B\n", ESP.getFreeHeap());
 }
 
 // ---------------------------------------------------------------- loop
 void loop() {
+  static bool loopStartedOnce = false;
+  if (!loopStartedOnce) { loopStartedOnce = true; Serial.println("[LOOP] loop() started"); }
+
   // IR sensor: ตรวจถี่ ๆ เพื่อปิดเสียงให้ทันทีเมื่อมีคนมา
   handleIr();
 
