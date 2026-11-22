@@ -2,12 +2,14 @@
  * 03_ir_test.ino — ทดสอบ/ปรับ IR sensor ให้ "ผ่าน" (ESP8266 / NodeMCU v2)
  * ---------------------------------------------------------------------------
  * ใช้เมื่อ `01_selftest` ข้อ [4/7] ยังไม่ผ่าน (เช่น OUT ค้าง LOW) หรือต้องหมุน
- * trimpot ให้แม่น — สเก็ตช์นี้จะพิมพ์ค่าขา D7 ต่อเนื่องและสรุปผลให้อ่านง่าย
+ * trimpot ให้แม่น — สเก็ตช์นี้จะพิมพ์ค่าขา A0 (analog) หรือ D7 (digital) ต่อเนื่อง
+ * พร้อมสรุปผลให้อ่านง่าย
  *
- * การต่อ (3 เส้น):   VCC -> 3V3 | GND -> G | OUT -> D7 (GPIO13)
+ * การต่อ (3 เส้น):   VCC -> 3V3 | GND -> G | OUT -> A0   (ค่าเริ่มต้น)
+ *   เปลี่ยนขา: แก้ PIN_IR_SENSOR + IR_USE_ANALOG ด้านล่าง (D7 = 0, A0 = 1)
  *   ถ้าเลี้ยง 3.3V แล้ว OUT ค้าง LOW ให้เลี้ยง 5V จาก VIN แล้วลดแรงดันที่ OUT:
  *
- *        OUT --[1k]--+-- D7 (GPIO13)
+ *        OUT --[1k]--+-- A0
  *                    |
  *                  [2k]
  *                    |
@@ -48,6 +50,8 @@ bool printOn = true;             // หยุดบรรทัดสถาน�
 
 int      raw = -1;               // ค่าที่อ่านได้ล่าสุด (HIGH/LOW)
 int      rawAnalog = 0;          // ค่าดิบจาก analogRead (ใช้เมื่อ IR_USE_ANALOG = 1)
+int      a0Min = 4095;           // ค่า A0 ต่ำสุดที่เคยเห็น (ดูว่าสัญญาณขยับจริงไหม)
+int      a0Max = 0;              // ค่า A0 สูงสุดที่เคยเห็น
 int      rawLast = -1;           // ค่าก่อนหน้า (ใช้จับการเปลี่ยน)
 uint32_t lastChangeMs = 0;       // เวลาที่ค่าดิบเริ่มเปลี่ยน (ใช้ debounce)
 uint32_t lastPrintMs  = 0;
@@ -65,6 +69,8 @@ float    lowMs = 0, highMs = 0;  // เวลารวมของแต่ล�
 int readIr() {
 #if IR_USE_ANALOG
   rawAnalog = analogRead(PIN_IR_SENSOR);
+  if (rawAnalog < a0Min) a0Min = rawAnalog;
+  if (rawAnalog > a0Max) a0Max = rawAnalog;
   return (rawAnalog > IR_ANALOG_THRESHOLD) ? HIGH : LOW;
 #else
   rawAnalog = 0;
@@ -117,6 +123,10 @@ void printSummary() {
   Serial.printf(" เวลาทดสอบ %.1f วิ | OUT=LOW %.1f วิ | OUT=HIGH %.1f วิ\n", t, lowMs, highMs);
   Serial.printf(" ตรวจพบ %lu ครั้ง | ปล่อย %lu ครั้ง | เคยเห็น LOW=%d HIGH=%d\n",
                 (unsigned long)nDetect, (unsigned long)nRelease, everLow, everHigh);
+#if IR_USE_ANALOG
+  Serial.printf(" ค่า A0: ต่ำสุด=%d สูงสุด=%d %s\n", a0Min, a0Max,
+                (a0Max - a0Min < 50) ? "(นิ่งเกือบสนิท = ไม่มีสัญญาณเข้าขา/OUT ค้าง)" : "(ขยับได้ = มีสัญญาณ)");
+#endif
   if (pass) {
     Serial.println(F(" ผล: ผ่าน [OK] — เซนเซอร์ตอบสนอง ใช้ปิดเสียงเตือนได้"));
     Serial.println(F("      ขั้นต่อไป: แฟลช esp8266_medbox -> สั่ง \"ทดสอบ\" ใน Telegram"));
@@ -150,6 +160,7 @@ void handleSerial() {
         nDetect = nRelease = 0;
         lowMs = highMs = 0.0f;
         everLow = everHigh = false;
+        a0Min = 4095; a0Max = 0;
         Serial.println("รีเซ็ตตัวนับแล้ว — เริ่มโบกมือใหม่");
         break;
       case 'b': case 'B':
