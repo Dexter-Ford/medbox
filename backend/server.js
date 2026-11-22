@@ -10,6 +10,8 @@
  *   POST /api/events        ESP8266 ส่ง log (JSON) เข้ามาเก็บ
  *   GET  /api/events?limit= ดู log ล่าสุด
  *   GET  /api/state?date=   สรุปของวัน (YYYY-MM-DD, ค่าเริ่มต้น = วันนี้)
+ *   GET  /api/report?from=&to=  สรุปรายวันหลายวัน + ความสม่ำเสมอ (ค่าเริ่มต้น 7 วันล่าสุด)
+ *   GET  /report            หน้ารายงานย้อนหลัง (เลือกช่วงวันที่ได้)
  *   POST /api/face/verify   ESP32-CAM ส่งภาพ JPEG -> ตอบ {match:true|false} (LBPH)
  *   POST /api/face/enroll?name=  ลงทะเบียนใบหน้า (body = ภาพ JPEG ของผู้สูงอายุ)
  *   GET  /api/face/enrolled รายชื่อคนที่ลงทะเบียนไว้
@@ -186,6 +188,55 @@ function typeLabel(t) {
   return TYPE_LABEL[t] || t || '';
 }
 
+// ---------------------------------------------------------------- รายงานย้อนหลัง
+function fmtDate(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function parseDate(str) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || ''));
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+/** รายชื่อวันที่จาก from ถึง to (จำกัด 400 วัน กันลูปยาว) */
+function dateList(fromStr, toStr) {
+  const from = parseDate(fromStr);
+  const to = parseDate(toStr);
+  if (!from || !to || from > to) return [];
+  const out = [];
+  for (let d = new Date(from); d <= to && out.length < 400; d.setDate(d.getDate() + 1)) {
+    out.push(fmtDate(d));
+  }
+  return out;
+}
+
+/** สรุปรายวันในช่วงวันที่ (ใช้ summarize() ตัวเดิมต่อวัน) */
+function reportFor(events, fromStr, toStr) {
+  const days = dateList(fromStr, toStr).map((date) => {
+    const s = summarize(events, date);
+    return {
+      date,
+      taken: s.taken,
+      missed: s.missed,
+      snooze: s.snooze,
+      remind: s.remind,
+      faceFail: s.faceFail,
+      irPresent: s.irPresent,
+      pillsLeft: s.pillsLeft,
+      events: s.events,
+    };
+  });
+  const totals = {
+    taken: 0, missed: 0, snooze: 0, remind: 0, faceFail: 0, irPresent: 0, events: 0,
+  };
+  for (const day of days) for (const key of Object.keys(totals)) totals[key] += day[key];
+  const doses = totals.taken + totals.missed;
+  const adherence = doses ? Math.round((totals.taken / doses) * 100) : null;
+  return { from: fromStr, to: toStr, days, totals, adherence };
+}
+
 // ---------------------------------------------------------------- pages
 function dashboardHtml(state, recent) {
   const rows = recent
@@ -230,7 +281,8 @@ function dashboardHtml(state, recent) {
 <table><thead><tr><th>เวลา</th><th>เหตุการณ์</th><th>รายละเอียด</th><th>ยาเหลือ</th></tr></thead>
 <tbody>${rows || '<tr><td colspan="4">ยังไม่มีข้อมูล</td></tr>'}</tbody></table>
 <p class="muted">อัปเดตอัตโนมัติทุก 30 วินาที · API: <a href="/api/state">/api/state</a> ·
-<a href="/api/events?limit=50">/api/events</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a></p>
+<a href="/api/events?limit=50">/api/events</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a> ·
+<a href="/report">รายงานย้อนหลัง</a></p>
 </body></html>`;
 }
 
@@ -345,6 +397,72 @@ $('file').onchange = async function (ev) {
 </body></html>`;
 }
 
+/**
+ * รายงานย้อนหลังหลายวัน (ใช้ข้อมูลจาก /api/report ตัวเดียวกัน)
+ */
+function reportHtml(report) {
+  const { from, to, days, totals, adherence } = report;
+  const maxDose = Math.max(1, ...days.map((d) => d.taken + d.missed));
+
+  const rows = days.length
+    ? days
+        .map((d) => {
+          const okPct = Math.round((d.taken / maxDose) * 100);
+          const badPct = Math.round((d.missed / maxDose) * 100);
+          return `<tr><td>${d.date}</td><td>${d.taken}</td><td>${d.missed}</td><td>${d.snooze}</td>
+            <td>${d.faceFail}</td><td>${d.pillsLeft ?? '-'}</td>
+            <td class="bar"><span class="fill-ok" style="width:${okPct}%"></span><span class="fill-bad" style="width:${badPct}%"></span></td></tr>`;
+        })
+        .join('')
+    : '<tr><td colspan="7">ไม่มีข้อมูลในช่วงวันที่นี้ (ตรวจรูปแบบวันที่ YYYY-MM-DD)</td></tr>';
+
+  return `<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>รายงานย้อนหลัง - MedBox</title>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
+  h1{font-size:20px;margin:0 0 12px}
+  .cards{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 18px}
+  .card{background:#1e293b;border-radius:12px;padding:14px 18px;min-width:120px}
+  .card b{display:block;font-size:24px;margin-top:4px}
+  .ok b{color:#4ade80}.bad b{color:#f87171}.warn b{color:#fbbf24}
+  form{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:0 0 18px}
+  label{font-size:13px;color:#94a3b8;display:block}
+  input,button{padding:8px;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#e2e8f0;font-size:14px}
+  button{background:#2563eb;border:0;cursor:pointer}
+  table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:12px;overflow:hidden;font-size:14px}
+  th,td{padding:8px 12px;text-align:left;border-bottom:1px solid #334155}
+  th{background:#273449;font-weight:600}
+  td.bar{width:180px}
+  .bar{display:flex;height:12px;background:#0b1220;border-radius:6px;overflow:hidden;margin-top:4px}
+  .fill-ok{background:#4ade80;display:block;height:100%}
+  .fill-bad{background:#f87171;display:block;height:100%}
+  a{color:#60a5fa}.muted{color:#94a3b8;font-size:13px}
+</style></head>
+<body>
+<h1>รายงานย้อนหลัง ${from} → ${to}</h1>
+<div class="cards">
+  <div class="card ok"><span>กินยาครบ</span><b>${totals.taken}</b></div>
+  <div class="card bad"><span>ลืมกิน</span><b>${totals.missed}</b></div>
+  <div class="card warn"><span>เลื่อนเตือน</span><b>${totals.snooze}</b></div>
+  <div class="card"><span>ยืนยันหน้าไม่ผ่าน</span><b>${totals.faceFail}</b></div>
+  <div class="card ${adherence !== null && adherence >= 80 ? 'ok' : 'bad'}">
+    <span>ความสม่ำเสมอ</span><b>${adherence === null ? '-' : adherence + '%'}</b></div>
+</div>
+<form method="get" action="/report">
+  <div><label for="from">จากวันที่</label><input id="from" type="date" name="from" value="${from}"></div>
+  <div><label for="to">ถึงวันที่</label><input id="to" type="date" name="to" value="${to}"></div>
+  <button type="submit">ดูรายงาน</button>
+</form>
+<table><thead><tr><th>วันที่</th><th>กิน</th><th>ลืม</th><th>เลื่อน</th>
+  <th>หน้าไม่ผ่าน</th><th>ยาเหลือ</th><th>สัดส่วน (เขียว=กิน / แดง=ลืม)</th></tr></thead>
+<tbody>${rows}</tbody></table>
+<p class="muted">ข้อมูลจาก <a href="/api/report?from=${from}&to=${to}">/api/report</a> ·
+  <a href="/">dashboard วันนี้</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a></p>
+</body></html>`;
+}
+
 // ---------------------------------------------------------------- server
 const server = http.createServer(async (req, res) => {
   const parsed = url.parse(req.url, true);
@@ -373,6 +491,18 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/state') {
       const date = parsed.query.date || todayStr();
       return sendJson(res, 200, summarize(loadEvents(), date));
+    }
+
+    // สรุปรายวันหลายวัน: /api/report?from=2026-11-16&to=2026-11-22 (ค่าเริ่มต้น = 7 วันล่าสุด)
+    if (req.method === 'GET' && pathname === '/api/report') {
+      const to = String(parsed.query.to || todayStr());
+      const from = String(
+        parsed.query.from || fmtDate(new Date(Date.now() - 6 * 24 * 60 * 60 * 1000))
+      );
+      if (!parseDate(from) || !parseDate(to)) {
+        return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' });
+      }
+      return sendJson(res, 200, reportFor(loadEvents(), from, to));
     }
 
     if (req.method === 'POST' && pathname === '/api/face/verify') {
@@ -468,6 +598,16 @@ const server = http.createServer(async (req, res) => {
       const people = enrolledPeople();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(enrollHtml(people, FACE_THRESHOLD));
+    }
+
+    // หน้ารายงานย้อนหลัง (ฟอร์มเลือกช่วงวันที่)
+    if (req.method === 'GET' && pathname === '/report') {
+      const to = String(parsed.query.to || todayStr());
+      const from = String(
+        parsed.query.from || fmtDate(new Date(Date.now() - 6 * 24 * 60 * 60 * 1000))
+      );
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(reportHtml(reportFor(loadEvents(), from, to)));
     }
 
     if (req.method === 'GET' && pathname === '/api/health') {

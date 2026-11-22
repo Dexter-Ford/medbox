@@ -26,7 +26,7 @@
 │   ├── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
 │   └── face_recog.py         ★ รู้จำใบหน้า (OpenCV LBPH): enroll / match / info / selftest
 └── backend/
-    ├── server.js           API เก็บ log + สถิติ + /enroll (dashboard และหน้าลงทะเบียนใบหน้า)
+    ├── server.js           API เก็บ log + สถิติ + /enroll + /report (dashboard/ลงทะเบียนใบหน้า/รายงาน)
     └── test.js             เทสต์ API (node --test backend/test.js)
 ```
 
@@ -301,7 +301,7 @@ python3 scripts/face_recog.py selftest                       # ต้องไ�
 curl --data-binary @ยาย.jpg "http://127.0.0.1:3000/api/face/enroll?name=ยาย"
 python3 scripts/face_recog.py info                           # ดูรายชื่อที่ลงทะเบียนแล้ว
 
-# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (12 เทสต์)
+# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (15 เทสต์)
 node --test backend/test.js
 ```
 
@@ -346,7 +346,17 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 | สแกนใบหน้าคนอื่น | `match:false, nearest:"obama", confidence:101.2` (> 70) |
 | ภาพที่ไม่มีใบหน้า | `match:false, reason:"ไม่พบใบหน้าในภาพ"` |
 | ภาพเสีย/อ่านไม่ได้ | HTTP 501 `face recognizer unavailable` + เก็บภาพไว้ตรวจ |
-| `node --test backend/test.js` | **ผ่าน 12/12** |
+| `node --test backend/test.js` | **ผ่าน 15/15** |
+
+### รายงานย้อนหลัง (`/report`)
+
+| Method | Path | ใช้ทำอะไร |
+|--------|------|-----------|
+| GET | `/api/report?from=YYYY-MM-DD&to=YYYY-MM-DD` | สรุปรายวันในช่วงวันที่ + `totals` + `adherence` (กิน ÷ (กิน+ลืม) เป็น %) |
+| GET | `/report` | หน้าเว็บรายงาน: เลือกช่วงวันที่, การ์ดสรุป, ตารางรายวัน + แถบสัดส่วน |
+
+ค่าเริ่มต้นเมื่อไม่ใส่วันที่ = **7 วันล่าสุด** · ถ้ารูปแบบวันที่ผิดตอบ 400 · ช่วงยาวสุด 400 วัน
+หน้า dashboard มีลิงก์ไปทั้ง `/enroll` และ `/report` แล้ว
 
 ## โหมดเดโม + คำสั่ง Telegram
 
@@ -402,6 +412,7 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 - [x] **คำสั่ง Telegram ขาเข้า** ครบ: รับยา, snooze, เวลา, สถานะ, ทดสอบ, ช่วย
 - [x] `docs/demo.md` สคริปต์สาธิต 10 นาที + แผนสำรอง + Q&A
 - [x] **หน้า `/enroll`** ลงทะเบียน/ทดสอบใบหน้าผ่านเบราว์เซอร์ (เว็บแคม + อัปโหลด/ถ่ายจากมือถือ)
+- [x] **หน้า `/report` + `/api/report`** รายงานย้อนหลังหลายวัน พร้อมค่า "ความสม่ำเสมอ" (adherence)
 - [ ] เว็บแอป UI เต็มรูปแบบ (dashboard ยังอ่านอย่างเดียว — ยังไม่มีหน้าแก้ตารางยา/ดูรายงานย้อนหลัง)
 
 ## ข้อจำกัดที่ต้องรู้

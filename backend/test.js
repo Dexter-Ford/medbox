@@ -269,3 +269,35 @@ test('GET /enroll แสดงหน้าลงทะเบียนใบห�
   assert.match(html, /getUserMedia/);
   assert.match(html, /api\/face\/enroll/);
 });
+
+test('GET /api/report สรุปหลายวัน + คำนวณความสม่ำเสมอ', async () => {
+  const date = todayStr();
+  const res = await fetch(`${BASE}/api/report?from=${date}&to=${date}`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.from, date);
+  assert.equal(body.to, date);
+  assert.equal(body.days.length, 1);
+  assert.equal(body.days[0].date, date);
+  assert.equal(body.totals.taken, 1);
+  assert.equal(body.totals.missed, 1);
+  assert.equal(body.totals.remind, 1);
+  assert.equal(body.adherence, 50, 'กิน 1 ลืม 1 = 50%');
+});
+
+test('GET /api/report วันที่ผิดรูปแบบ -> 400', async () => {
+  const res = await fetch(`${BASE}/api/report?from=22-11-2026&to=${todayStr()}`);
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD');
+});
+
+test('GET /report แสดงหน้ารายงานย้อนหลัง (HTML)', async () => {
+  const date = todayStr();
+  const res = await fetch(`${BASE}/report?from=${date}&to=${date}`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  const html = await res.text();
+  assert.match(html, /รายงานย้อนหลัง/);
+  assert.match(html, /ความสม่ำเสมอ/);
+  assert.match(html, /50%/);
+});
