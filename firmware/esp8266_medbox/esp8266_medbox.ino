@@ -260,6 +260,44 @@ void tgSend(const String &text) {
   http.end();
 }
 
+// ---------------------------------------------------------------- คำสั่ง Telegram (ขาเข้า)
+String stateName() {
+  switch (state) {
+    case ST_IDLE:          return "ว่าง (รอเวลายา)";
+    case ST_REMIND:        return "กำลังเตือน";
+    case ST_WAIT_RESPONSE: return "กำลังเตือน (รอตอบ)";
+    case ST_VERIFY_FACE:   return "รอสแกนใบหน้า";
+  }
+  return "?";
+}
+
+String statusText() {
+  DateTime t = nowTime();
+  String s = "📋 สถานะกล่องยา\n";
+  s += "เวลา: " + two(t.hour()) + ":" + two(t.minute()) + "  " +
+       two(t.day()) + "/" + two(t.month()) + "/" + String(t.year());
+  if (!rtcTimeValid(t)) s += " (ยังไม่ซิงค์)";
+  s += "\nสถานะ: " + stateName();
+  s += "\nยาคงเหลือ: " + String(pillsRemaining) + " เม็ด";
+  if (scaleOk && LOADCELL_CALIBRATION > 0.0f) s += " (จากน้ำหนักจริง)";
+  s += "\nวันนี้: กิน " + String(takenToday) + " | ข้าม " + String(missedToday) +
+       " | เลื่อน " + String(snoozeToday);
+  s += "\nWiFi: " + String(wifiOk ? "ออนไลน์" : "ออฟไลน์");
+  s += "\nIR: " + String(irSilenced ? "ปิดเสียงอยู่ (มีคนหน้าเครื่อง)"
+                                   : (IR_ENABLED ? "พร้อม" : "ปิดใช้"));
+  s += "\nโหมดเดโม: " + String(DEMO_MODE ? "เปิด" : "ปิด");
+  return s;
+}
+
+String helpText() {
+  return String("🤖 คำสั่งที่ใช้ได้\n") +
+         "• รับยา / taken — ยืนยันว่ากินยาแล้ว\n" +
+         "• snooze / เลื่อน — เลื่อนเตือน " + String(SNOOZE_MINUTES) + " นาที\n" +
+         "• เวลา / time — ดูเวลากล่องยา\n" +
+         "• สถานะ / status — สรุปยาคงเหลือ + สถิติวันนี้\n" +
+         "• ทดสอบ / test — เริ่มเตือนทันที (ใช้สาธิต)";
+}
+
 void tgPoll() {
   if (!tgEnabled()) return;
   if (millis() - lastTgPollMs < 3000) return;
@@ -302,6 +340,19 @@ void tgPoll() {
       if (!rtcTimeValid(t)) out += "\n⚠️ เวลายังไม่ถูก (รอ NTP/WiFi)";
       else if (!wifiOk)      out += "\n(ตอนนี้ offline ใช้เวลาจาก RTC)";
       tgSend(out);
+    } else if (text.indexOf("ทดสอบ") >= 0 || text.indexOf("test") >= 0) {
+      if (state == ST_IDLE) {
+        startReminder(0);
+        tgSend("🧪 โหมดทดสอบ: เริ่มเตือนมื้อ Morning 08:00 ทันที\n"
+               "กดปุ่ม \"รับยา\" หรือพิมพ์ \"รับยา\" / \"snooze\" เพื่อทดสอบต่อ");
+        logEvent("demo_remind", "เริ่มทดสอบการเตือนผ่านคำสั่ง Telegram");
+      } else {
+        tgSend("⚠️ ตอนนี้กำลังเตือนอยู่แล้ว — พิมพ์ \"รับยา\" หรือ \"snooze\" ก่อน");
+      }
+    } else if (text.indexOf("สถานะ") >= 0 || text.indexOf("status") >= 0) {
+      tgSend(statusText());
+    } else if (text.indexOf("ช่วย") >= 0 || text.indexOf("help") >= 0 || text.indexOf("เมนู") >= 0) {
+      tgSend(helpText());
     }
   }
 }

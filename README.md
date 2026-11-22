@@ -11,7 +11,8 @@
 ├── .gitignore            กัน secrets.h / build/ / backend/data/ ออกจาก git
 ├── docs/
 │   ├── pinmap.md        ตารางขา + เหตุผลการเลือกขา
-│   └── bom.md           รายการอุปกรณ์ / สิ่งที่ยังขาด
+│   ├── bom.md           รายการอุปกรณ์ / สิ่งที่ยังขาด
+│   └── demo.md          ★ สคริปต์สาธิต 10 นาที + แผนสำรอง + Q&A
 ├── firmware/
 │   ├── 01_selftest/        ★ ใช้ก่อนอย่างอื่น: ทดสอบฮาร์ดแวร์ + หาขา I2C จริง
 │   ├── 02_calibrate_hx711/ ★ คาลิเบรต load cell (หา LOADCELL_CALIBRATION / PILL_WEIGHT_G)
@@ -22,7 +23,8 @@
 │   ├── build_all.sh          คอมไพล์ทั้ง 4 สเก็ตช์
 │   ├── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
 │   ├── monitor.sh            เปิด Serial Monitor (สลับไป host ให้เองถ้าอยู่ใน Flatpak)
-│   └── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
+│   ├── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
+│   └── face_recog.py         ★ รู้จำใบหน้า (OpenCV LBPH): enroll / match / info / selftest
 └── backend/
     ├── server.js           API เก็บ log + สถิติ (Node.js ไม่ต้องลง dependency)
     └── test.js             เทสต์ API (node --test backend/test.js)
@@ -291,9 +293,78 @@ cp firmware/esp32cam_node/secrets.h.example   firmware/esp32cam_node/secrets.h
 # 4) backend (optional) — ตั้ง BACKEND_URL ใน secrets.h เป็น http://<ip เครื่องนี้>:3000/api/events
 node backend/server.js
 
-# 5) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (6 เทสต์)
+# 5) ระบบสแกนใบหน้า (ทำครั้งเดียว) — ติดตั้ง OpenCV แล้วลงทะเบียนใบหน้าผู้สูงอายุ
+python3 -m pip install --user opencv-contrib-python-headless numpy
+python3 scripts/face_recog.py selftest                       # ต้องได้ {"ok": true, ...}
+curl --data-binary @ยาย.jpg "http://127.0.0.1:3000/api/face/enroll?name=ยาย"
+python3 scripts/face_recog.py info                           # ดูรายชื่อที่ลงทะเบียนแล้ว
+
+# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (11 เทสต์)
 node --test backend/test.js
 ```
+
+## ระบบสแกนใบหน้า (OpenCV LBPH)
+
+เดิม `/api/face/verify` เป็นแค่ตัวรับภาพที่ตอบ `match:false` เสมอ ตอนนี้ **ทำงานจริงแล้ว**
+โดยไม่ต้องใช้ cloud และไม่ต้อง compile dlib:
+
+```
+ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG--> backend /api/face/verify
+                                                                        |
+                                                          scripts/face_recog.py (LBPH)
+                                                                        |
+                                                    {match, name, confidence} -> กล่องตัดสินใจ
+```
+
+| ส่วน | รายละเอียด |
+|------|-----------|
+| อัลกอริทึม | Haar cascade หาหน้า → ครอป 100×100 เทา → equalizeHist → `cv2.face.LBPHFaceRecognizer` |
+| การเทรน | เทรนใหม่ทุกครั้งที่เรียก (ชุดภาพเล็ก ใช้เวลา ~0.1 วิ) ไม่ต้องมีขั้นตอน build model |
+| ข้อมูล | `backend/data/faces/enrolled/<ชื่อ>/001.pgm` (ใบหน้าที่ครอปแล้ว) + ภาพดิบทุกครั้งที่สแกน |
+| เกณฑ์ผ่าน | ระยะ LBPH ≤ 70 (ปรับได้ `FACE_THRESHOLD=60 node backend/server.js` หรือ `--threshold`) |
+| ถ้าไม่มี OpenCV | ตอบ **501** พร้อมเหตุผล (ไม่แกล้งตอบผ่าน) — ระบบยังเดินต่อได้ด้วยปุ่ม |
+
+### API ที่เพิ่ม
+
+| Method | Path | ใช้ทำอะไร |
+|--------|------|-----------|
+| POST | `/api/face/enroll?name=ยาย` | body = ภาพ JPEG/PNG → ครอปหน้าเก็บเป็นตัวอย่าง (ทำซ้ำได้หลายรูป) |
+| POST | `/api/face/verify` | body = ภาพจากกล้อง → `{match, name, confidence, threshold, savedAs}` |
+| GET | `/api/face/enrolled` | รายชื่อ + จำนวนตัวอย่างของแต่ละคน |
+| GET | `/api/health` | เพิ่ม `face: {recognizer, scriptFound, enrolled, samples, threshold}` |
+
+### ผลทดสอบจริง (22 พ.ย. 2026)
+
+| สถานการณ์ | ผล |
+|-----------|-----|
+| ลงทะเบียน 2 รูป (คนเดียวกัน คนละภาพ) | `{"ok":true,"samples":2}` |
+| สแกนภาพที่ลงทะเบียนไว้ | `match:true, name:"obama", confidence:0.0` |
+| สแกนใบหน้าคนอื่น | `match:false, nearest:"obama", confidence:101.2` (> 70) |
+| ภาพที่ไม่มีใบหน้า | `match:false, reason:"ไม่พบใบหน้าในภาพ"` |
+| ภาพเสีย/อ่านไม่ได้ | HTTP 501 `face recognizer unavailable` + เก็บภาพไว้ตรวจ |
+| `node --test backend/test.js` | **ผ่าน 11/11** |
+
+## โหมดเดโม + คำสั่ง Telegram
+
+### `DEMO_MODE` (ใน `config.h`)
+
+| ค่า | เตือนซ้ำ | รอตอบก่อนถือว่าลืม | Snooze |
+|-----|---------|--------------------|--------|
+| `false` (ปกติ) | 3 นาที | 15 นาที | 15 นาที |
+| `true` (เดโม) | 30 วินาที | 2 นาที | 1 นาที |
+
+### คำสั่งที่พิมพ์ในแชท Telegram (ทำงานสองทางแล้ว)
+
+| คำสั่ง | ผล |
+|--------|-----|
+| `รับยา` / `taken` | ยืนยันว่ากินยาแล้ว (เข้าสู่ขั้นสแกนหน้า) |
+| `snooze` / `เลื่อน` | เลื่อนเตือนออกไปตาม `SNOOZE_MINUTES` |
+| `เวลา` / `time` | ตอบเวลาปัจจุบันจาก RTC + เตือนถ้ายังไม่ซิงค์ NTP |
+| `สถานะ` / `status` | สรุปสถานะ, ยาคงเหลือ, สถิติวันนี้, WiFi, IR, โหมดเดโม |
+| `ทดสอบ` / `test` | **เริ่มการเตือนทันที** (ใช้สาธิตโดยไม่ต้องรอถึงเวลา) |
+| `ช่วย` / `help` / `เมนู` | แสดงรายการคำสั่งทั้งหมด |
+
+> คำสั่งทั้งหมดถูกกรองด้วย `TELEGRAM_CHAT_ID` — แชทอื่นสั่งงานไม่ได้
 
 ## สถานะงาน
 
@@ -302,7 +373,7 @@ node --test backend/test.js
 - [x] **คอมไพล์ผ่านทั้ง 4 สเก็ตช์** ด้วย `scripts/build_all.sh` (esp8266 ×3 + esp32-cam 1,030,221 B / 32%)
 - [x] แก้ ESP32-CAM ที่คอมไพล์ไม่ผ่าน (ขาด `#include <HTTPClient.h>`) + ย้าย WiFi/URL ไป `config.h`/`secrets.h`
 - [x] แยกค่าลับออกจาก git (`secrets.h` + `.gitignore`) และ `git init` เก็บประวัติงานไว้แล้ว
-- [x] เทสต์ backend อัตโนมัติ 6 เคส (`node --test backend/test.js`) ผ่านทั้งหมด
+- [x] เทสต์ backend อัตโนมัติ **11 เคส** (`node --test backend/test.js`) ผ่านทั้งหมด
 - [x] sketch ทดสอบฮาร์ดแวร์ + หาขา I2C อัตโนมัติ (แฟลชจริงแล้ว: I2C/OLED/RTC/WiFi ผ่าน)
 - [x] **แฟลชขึ้นบอร์ดจริงได้แล้ว** (`arduino-cli` ผ่าน `flatpak-spawn --host`) — selftest + medbox ผ่านทั้งคู่
 - [x] **ยืนยัน HX711 บนบอร์ดจริง** (DT=D5/SCK=D6, raw แปรผันตามน้ำหนัก) — เหลือคาลิเบรต
@@ -320,7 +391,12 @@ node --test backend/test.js
 - [ ] ต่อ IR sensor ที่ **D7** (VCC/GND/OUT) แล้วรัน selftest ข้อ [4/7]
 - [ ] ต่อปุ่ม 2 ตัว (D0 + R 10k pull-up, D3) แล้วกดทดสอบซ้ำ
 - [ ] ทดสอบ Telegram สองทาง (แจ้งเตือนออก + พิมพ์ "รับยา"/"เวลา" เข้า)
-- [ ] ระบบสแกนใบหน้า (ต้องเลือกว่าจะทำบน ESP32-CAM หรือ server)
+  → **โค้ดเสร็จแล้ว** (`tgPoll()` + คำสั่ง ทดสอบ/สถานะ/ช่วย) เหลือกดทดสอบบนบอร์ดจริง
+- [x] **ระบบสแกนใบหน้าจริง** ที่ backend: `scripts/face_recog.py` (OpenCV LBPH) + `/api/face/enroll`
+  + `/api/face/verify` ตอบ `match` จริง (ทดสอบแล้ว: คนเดิมผ่าน / คนอื่นไม่ผ่าน)
+- [x] **โหมดเดโม** `DEMO_MODE` ใน config.h (ย่นเวลาเตือนซ้ำ/timeout/snooze สำหรับสาธิต)
+- [x] **คำสั่ง Telegram ขาเข้า** ครบ: รับยา, snooze, เวลา, สถานะ, ทดสอบ, ช่วย
+- [x] `docs/demo.md` สคริปต์สาธิต 10 นาที + แผนสำรอง + Q&A
 - [ ] เว็บแอป UI (ตอนนี้เป็นหน้า dashboard อ่านอย่างเดียว)
 
 ## ข้อจำกัดที่ต้องรู้
@@ -341,3 +417,11 @@ node --test backend/test.js
    - ถ้ารัน `arduino-cli` จากใน VS Code ที่เป็น Flatpak จะโดน sandbox บล็อกอุปกรณ์ (`Port monitor error: open failed: Permission denied`)
      → ให้สั่งแฟลชจาก terminal ของเครื่องจริง หรือผ่าน `flatpak-spawn --host`
      ตัวอย่าง: `flatpak-spawn --host ~/.local/bin/arduino-cli upload -p /dev/ttyUSB0 --fqbn esp8266:esp8266:nodemcuv2 --build-path build/medbox firmware/esp8266_medbox`
+8. **ระบบรู้จำใบหน้าแบบ LBPH** ต้องการหน้าเต็ม หันตรง และแสงพอ (Haar cascade หา frontal face)
+   แนะนำลงทะเบียน 2–3 รูปต่อคน ความแม่นยำต่ำกว่า ArcFace/FaceNet มาก
+   ถ้าต้องการแม่นขึ้นให้เปลี่ยนตัวเรียกใน `runRecognizer()` (backend/server.js) เป็น ArcFace/face_recognition
+   โดย API ฝั่งกล่องยาไม่ต้องแก้ (ยังตอบ `{match:true|false}` เหมือนเดิม)
+9. **OpenCV เป็นของ Python ไม่ใช่ของ Node** — ต้องติดตั้งแยก
+   `python3 -m pip install --user opencv-contrib-python-headless numpy`
+   ถ้าเครื่องที่นำไปเดโมไม่มี ให้ใช้โหมดจำลอง `FACE_VERDICT=allow node backend/server.js` (ตอบผ่านเสมอ)
+   หรือ `FACE_VERDICT=deny` (ตอบไม่ผ่านเสมอ) เพื่อซ้อมระบบโดยไม่ต้องมีใบหน้าจริง

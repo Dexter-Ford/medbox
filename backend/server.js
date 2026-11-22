@@ -10,8 +10,15 @@
  *   POST /api/events        ESP8266 ส่ง log (JSON) เข้ามาเก็บ
  *   GET  /api/events?limit= ดู log ล่าสุด
  *   GET  /api/state?date=   สรุปของวัน (YYYY-MM-DD, ค่าเริ่มต้น = วันนี้)
- *   POST /api/face/verify   ESP32-CAM ส่งภาพ JPEG (ต้องต่อระบบรู้จำใบหน้าเอง)
+ *   POST /api/face/verify   ESP32-CAM ส่งภาพ JPEG -> ตอบ {match:true|false} (LBPH)
+ *   POST /api/face/enroll?name=  ลงทะเบียนใบหน้า (body = ภาพ JPEG ของผู้สูงอายุ)
+ *   GET  /api/face/enrolled รายชื่อคนที่ลงทะเบียนไว้
  *   GET  /                  หน้าเว็บสรุป (auto refresh)
+ *
+ * ★ ระบบรู้จำใบหน้า: เรียก scripts/face_recog.py (OpenCV LBPH) ผ่าน child_process
+ *   ถ้าติดตั้ง OpenCV ไว้ = ทำงานจริง; ถ้าไม่ = ตอบ 501 พร้อมเหตุผล (ไม่แกล้งผ่าน)
+ *   ตั้งค่าได้ด้วย env: FACE_THRESHOLD (ค่าเริ่มต้น 70), FACE_PYTHON, FACE_SCRIPT
+ *   FACE_VERDICT=allow|deny ยังใช้เป็นโหมดจำลองไว้ซ้อมมือได้
  */
 'use strict';
 
@@ -19,6 +26,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const url = require('url');
+const { execFile } = require('child_process');
 
 const PORT = Number(process.env.PORT || 3000);
 // ไฟล์ข้อมูล (เปลี่ยนได้ด้วย env DATA_DIR — ใช้ในเทสต์เพื่อไม่ให้ปนข้อมูลจริง)
@@ -27,11 +35,19 @@ const DATA_DIR = process.env.DATA_DIR
   : path.join(__dirname, 'data');
 const EVENTS_FILE = path.join(DATA_DIR, 'events.jsonl');
 const FACES_DIR = path.join(DATA_DIR, 'faces');
+const FACE_ENROLL_DIR = path.join(FACES_DIR, 'enrolled');
 
-const FACE_VERDICT = process.env.FACE_VERDICT || ''; // '' = ยังไม่ตั้งค่า, 'allow' | 'deny'
+const FACE_VERDICT = process.env.FACE_VERDICT || ''; // '' = ใช้ตัวรู้จำจริง, 'allow' | 'deny' = โหมดจำลอง
+const FACE_SCRIPT = process.env.FACE_SCRIPT
+  ? path.resolve(process.env.FACE_SCRIPT)
+  : path.join(__dirname, '..', 'scripts', 'face_recog.py');
+const FACE_PYTHON = process.env.FACE_PYTHON || 'python3';
+const FACE_THRESHOLD = Number(process.env.FACE_THRESHOLD || 70);
+const FACE_TIMEOUT_MS = Number(process.env.FACE_TIMEOUT_MS || 20000);
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(FACES_DIR, { recursive: true });
+fs.mkdirSync(FACE_ENROLL_DIR, { recursive: true });
 
 // ---------------------------------------------------------------- helpers
 function readBody(req, limitBytes = 4 * 1024 * 1024) {
@@ -66,6 +82,48 @@ function todayStr() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+// ---------------------------------------------------------------- รู้จำใบหน้า
+/** เรียก scripts/face_recog.py แล้วคืน JSON ที่สคริปต์พิมพ์ออกมา (ไม่ throw) */
+function runRecognizer(args) {
+  return new Promise((resolve) => {
+    const argv = [...args, '--dir', FACES_DIR, '--threshold', String(FACE_THRESHOLD)];
+    execFile(
+      FACE_PYTHON,
+      [FACE_SCRIPT, ...argv],
+      { timeout: FACE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const text = String(stdout || '').trim();
+        const line = text.split('\n').filter(Boolean).pop();
+        if (line) {
+          try {
+            return resolve(JSON.parse(line));
+          } catch {
+            /* ตกไปรายงาน error ข้างล่าง */
+          }
+        }
+        const detail = String(stderr || '').trim() || (err && err.message) || 'ไม่ทราบสาเหตุ';
+        resolve({ ok: false, error: detail.split('\n').pop().slice(0, 300) });
+      }
+    );
+  });
+}
+
+/** รายชื่อคนที่ลงทะเบียนไว้ (อ่านจากโฟลเดอร์ enrolled) */
+function enrolledPeople() {
+  if (!fs.existsSync(FACE_ENROLL_DIR)) return [];
+  const exts = ['.pgm', '.jpg', '.jpeg', '.png'];
+  return fs
+    .readdirSync(FACE_ENROLL_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => ({
+      name: d.name,
+      samples: fs
+        .readdirSync(path.join(FACE_ENROLL_DIR, d.name))
+        .filter((f) => exts.includes(path.extname(f).toLowerCase())).length,
+    }))
+    .filter((p) => p.samples > 0);
 }
 
 function loadEvents() {
@@ -210,17 +268,81 @@ const server = http.createServer(async (req, res) => {
       const img = await readBody(req);
       const file = path.join(FACES_DIR, `${Date.now()}.jpg`);
       fs.writeFileSync(file, img);
+      const savedAs = path.basename(file);
       console.log('[face] saved', file, img.length, 'bytes');
 
+      // โหมดจำลองไว้ซ้อมระบบโดยไม่ต้องมีคนจริง: FACE_VERDICT=allow|deny
       if (FACE_VERDICT === 'allow' || FACE_VERDICT === 'deny') {
-        return sendJson(res, 200, { match: FACE_VERDICT === 'allow', source: 'env' });
+        return sendJson(res, 200, { match: FACE_VERDICT === 'allow', source: 'env', savedAs });
       }
-      // ยังไม่ได้ต่อระบบรู้จำใบหน้า -> ตอบ false ตรง ๆ (ไม่แกล้งผ่าน)
-      return sendJson(res, 501, {
-        match: false,
-        reason: 'face recognition not configured',
-        hint: 'ต่อ ArcFace/face_recognition ที่นี่ แล้วตอบ {match:true|false}',
-        savedAs: path.basename(file),
+
+      const result = await runRecognizer(['match', file]);
+      if (result.ok === false) {
+        // ตัวรู้จำเรียกไม่ได้/อ่านภาพไม่ได้ -> บอกตามตรงว่าไม่ผ่าน ห้ามเดาว่าผ่าน
+        console.log('[face] recognizer error:', result.error);
+        return sendJson(res, 501, {
+          match: false,
+          reason: 'face recognizer unavailable',
+          detail: result.error,
+          hint: 'ตรวจเครื่องมือด้วย: python3 scripts/face_recog.py selftest',
+          savedAs,
+        });
+      }
+
+      console.log('[face]', result.match ? 'MATCH' : 'NO MATCH',
+        result.name || result.reason || '', 'conf=' + (result.confidence ?? '-'));
+      return sendJson(res, 200, {
+        match: !!result.match,
+        name: result.name || null,
+        reason: result.reason || null,
+        confidence: result.confidence ?? null,
+        threshold: result.threshold ?? FACE_THRESHOLD,
+        faces: result.faces ?? null,
+        enrolled: result.enrolled ?? null,
+        source: 'lbph',
+        savedAs,
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/face/enroll') {
+      const name = String(parsed.query.name || '').trim();
+      if (!name) {
+        return sendJson(res, 400, {
+          error: 'ต้องระบุชื่อ',
+          usage: 'POST /api/face/enroll?name=ยาย  (body = ภาพ JPEG)',
+        });
+      }
+      const img = await readBody(req);
+      if (!img.length) return sendJson(res, 400, { error: 'body ว่าง (ต้องส่งภาพ JPEG)' });
+
+      const tmp = path.join(FACES_DIR, `enroll-tmp-${Date.now()}.jpg`);
+      fs.writeFileSync(tmp, img);
+      const result = await runRecognizer(['enroll', name, tmp]);
+      if (result.ok === false) {
+        fs.rmSync(tmp, { force: true }); // เก็บเฉพาะภาพที่ใช้ลงทะเบียนได้
+        console.log('[face] enroll failed:', result.error);
+        return sendJson(res, 422, { ok: false, name, error: result.error });
+      }
+
+      const keep = path.join(FACES_DIR, `enroll-${result.name}-${Date.now()}.jpg`);
+      fs.renameSync(tmp, keep);
+      console.log('[face] enrolled', result.name, 'samples=' + result.samples);
+      return sendJson(res, 201, {
+        ok: true,
+        name: result.name,
+        samples: result.samples,
+        facesInImage: result.facesInImage,
+        savedAs: path.basename(keep),
+      });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/face/enrolled') {
+      const people = enrolledPeople();
+      return sendJson(res, 200, {
+        total: people.length,
+        threshold: FACE_THRESHOLD,
+        samples: people.reduce((sum, p) => sum + p.samples, 0),
+        people,
       });
     }
 
@@ -232,7 +354,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, port: PORT, facesDir: FACES_DIR });
+      const people = enrolledPeople();
+      return sendJson(res, 200, {
+        ok: true,
+        port: PORT,
+        facesDir: FACES_DIR,
+        face: {
+          recognizer: FACE_VERDICT ? `env:${FACE_VERDICT}` : 'lbph',
+          scriptFound: fs.existsSync(FACE_SCRIPT),
+          python: FACE_PYTHON,
+          threshold: FACE_THRESHOLD,
+          enrolled: people.length,
+          samples: people.reduce((sum, p) => sum + p.samples, 0),
+        },
+      });
     }
 
     sendJson(res, 404, { error: 'not found' });
@@ -243,8 +378,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
+  const people = enrolledPeople();
   console.log(`MedBox backend -> http://0.0.0.0:${PORT}`);
   console.log(`  events: ${EVENTS_FILE}`);
   console.log(`  faces : ${FACES_DIR}`);
+  console.log(
+    `  face  : ${FACE_VERDICT ? 'env:' + FACE_VERDICT : 'lbph'} | script ${fs.existsSync(FACE_SCRIPT) ? 'ok' : 'MISSING'} | ` +
+      `${people.length} คน (${people.reduce((s, p) => s + p.samples, 0)} รูป) | threshold ${FACE_THRESHOLD}`
+  );
 });
 

@@ -11,15 +11,70 @@
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 
 const PORT = Number(process.env.TEST_PORT || 3311);
 const BASE = `http://127.0.0.1:${PORT}`;
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'medbox-test-'));
+const FACE_SCRIPT = path.join(__dirname, '..', 'scripts', 'face_recog.py');
 let child;
+
+/** เครื่องนี้มี OpenCV (cv2) ให้ตัวรู้จำใบหน้าใช้หรือไม่ */
+const CV2_AVAILABLE = (() => {
+  try {
+    execFileSync('python3', ['-c', 'import cv2'], { stdio: 'ignore', timeout: 20000 });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = -1;
+  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])));
+  return Buffer.concat([len, typeBuf, data, crc]);
+}
+
+/** ภาพ PNG สีเทาเรียบ ๆ (ไม่มีใบหน้า) ไว้ทดสอบเส้นทาง "ไม่พบใบหน้า" */
+function solidPng(width, height, gray = 200) {
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height, gray);
+  for (let y = 0; y < height; y++) raw[y * stride] = 0; // filter = none
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // color type = RGB
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
 
 function todayStr() {
   const d = new Date();
@@ -56,12 +111,16 @@ after(() => {
   fs.rmSync(TMP_DATA, { recursive: true, force: true });
 });
 
-test('/api/health ตอบ ok', async () => {
+test('/api/health ตอบ ok + บอกสถานะตัวรู้จำใบหน้า', async () => {
   const res = await fetch(`${BASE}/api/health`);
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);
   assert.equal(body.port, PORT);
+  assert.ok(body.face, 'ต้องมีข้อมูล face');
+  assert.equal(body.face.enrolled, 0);
+  assert.equal(body.face.scriptFound, true, 'ต้องเห็น scripts/face_recog.py');
+  assert.equal(typeof body.face.threshold, 'number');
 });
 
 test('POST /api/events เก็บ log แล้ว /api/events + /api/state เห็นข้อมูล', async () => {
@@ -104,8 +163,8 @@ test('POST /api/events ที่ JSON เสีย -> 400', async () => {
   assert.equal((await res.json()).error, 'invalid json');
 });
 
-test('POST /api/face/verify ยังไม่ตั้งค่า -> 501 + เก็บภาพไว้', async () => {
-  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]); // JPEG ขนาดจิ๋ว
+test('POST /api/face/verify ภาพเสีย -> 501 + เก็บภาพไว้ (ไม่เดาว่าผ่าน)', async () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]); // JPEG ขนาดจิ๋ว อ่านไม่ได้
   const res = await fetch(`${BASE}/api/face/verify`, {
     method: 'POST',
     headers: { 'Content-Type': 'image/jpeg' },
@@ -114,8 +173,76 @@ test('POST /api/face/verify ยังไม่ตั้งค่า -> 501 + เ
   assert.equal(res.status, 501);
   const body = await res.json();
   assert.equal(body.match, false);
+  assert.equal(body.reason, 'face recognizer unavailable');
   assert.ok(body.savedAs, 'ต้องบอกชื่อไฟล์ที่บันทึก');
   assert.ok(fs.existsSync(path.join(TMP_DATA, 'faces', body.savedAs)));
+});
+
+test('POST /api/face/verify ภาพไม่มีใบหน้า -> 200 match:false', async () => {
+  const res = await fetch(`${BASE}/api/face/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png' },
+    body: solidPng(320, 240),
+  });
+  const body = await res.json();
+  if (!CV2_AVAILABLE) {
+    // เครื่องที่ไม่มี OpenCV ต้องตอบ 501 อย่างตรงไปตรงมา ไม่ใช่ผ่าน
+    assert.equal(res.status, 501);
+    assert.equal(body.match, false);
+    return;
+  }
+  assert.equal(res.status, 200);
+  assert.equal(body.match, false);
+  assert.equal(body.reason, 'ไม่พบใบหน้าในภาพ');
+  assert.equal(body.source, 'lbph');
+  assert.equal(body.faces, 0);
+});
+
+test('POST /api/face/enroll ไม่ระบุชื่อ -> 400', async () => {
+  const res = await fetch(`${BASE}/api/face/enroll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png' },
+    body: solidPng(120, 120),
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, 'ต้องระบุชื่อ');
+});
+
+test('POST /api/face/enroll ภาพไม่มีใบหน้า -> 422 และไม่ทิ้งไฟล์ขยะ', async () => {
+  const res = await fetch(`${BASE}/api/face/enroll?name=ยาย`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png' },
+    body: solidPng(320, 240),
+  });
+  assert.equal(res.status, 422);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.ok(body.error, 'ต้องบอกเหตุผลที่ลงทะเบียนไม่ได้');
+  const leftovers = fs
+    .readdirSync(path.join(TMP_DATA, 'faces'))
+    .filter((f) => f.startsWith('enroll-tmp-'));
+  assert.deepEqual(leftovers, [], 'ต้องลบภาพชั่วคราวที่ใช้ไม่ได้');
+});
+
+test('GET /api/face/enrolled ตอนยังไม่มีใครลงทะเบียน', async () => {
+  const res = await fetch(`${BASE}/api/face/enrolled`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.total, 0);
+  assert.deepEqual(body.people, []);
+});
+
+test('scripts/face_recog.py selftest (ท่อ LBPH เทรน+ทำนายได้)', (t) => {
+  if (!CV2_AVAILABLE) {
+    t.skip('เครื่องนี้ไม่มี OpenCV');
+    return;
+  }
+  const out = execFileSync('python3', [FACE_SCRIPT, 'selftest'], { encoding: 'utf8' });
+  const body = JSON.parse(out.trim().split('\n').filter(Boolean).pop());
+  assert.equal(body.ok, true);
+  assert.equal(body.labelA, 0);
+  assert.equal(body.labelB, 1);
+  assert.ok(body.distA < body.distB, 'คนเดิมต้องได้ระยะใกล้กว่าคนอื่น');
 });
 
 test('GET หน้าที่ไม่มี -> 404', async () => {

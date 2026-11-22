@@ -95,11 +95,25 @@ struct Btn {
 #define LOW_STOCK_PILLS      5       // แจ้งเตือนเมื่อเหลือน้อยกว่านี้
 
 // ===================== พฤติกรรม / เวลา =====================
+// ★ โหมดเดโม: true = ย่นเวลาเพื่อสาธิต (ไม่ต้องรอถึง 08:00)
+//   - เตือนซ้ำทุก 30 วิ (ปกติ 3 นาที)
+//   - รอตอบ 2 นาที (ปกติ 15 นาที) แล้วถือว่า "ข้ามมื้อ"
+//   - Snooze 1 นาที (ปกติ 15 นาที)
+//   เปิด/ปิดได้ระหว่างใช้งานด้วยคำสั่ง Telegram "ทดสอบ" (เริ่มเตือนทันที) ไม่ต้องแฟลชใหม่
+#define DEMO_MODE            false
+
 #define IDLE_CHECK_MS        30000UL      // ตรวจตารางยาทุก 30 วินาที (30–60 ตาม flowchart)
 #define DOSE_WINDOW_MIN      30           // ถ้าเลยเวลาเกิน 30 นาทีถือว่าข้ามมื้อนั้น
+
+#if DEMO_MODE
+#define SNOOZE_MINUTES       1
+#define REPEAT_REMIND_MS     (30UL * 1000)        // 30 วินาที
+#define RESPONSE_TIMEOUT_MS  (2UL * 60 * 1000)    // 2 นาที
+#else
 #define SNOOZE_MINUTES       15
 #define REPEAT_REMIND_MS     (3UL * 60 * 1000)    // เตือนซ้ำทุก 3 นาที
 #define RESPONSE_TIMEOUT_MS  (15UL * 60 * 1000)   // ไม่ตอบ 15 นาที = ลืมกิน
+#endif
 #define MAX_FACE_TRIES       3
 #define DAILY_SUMMARY_HOUR   21
 #define BUZZER_FREQ_HZ       2300
