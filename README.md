@@ -21,6 +21,7 @@
 ├── scripts/
 │   ├── install_toolchain.sh  ติดตั้ง arduino-cli + core + ไลบรารี + Node (ไม่ต้อง sudo)
 │   ├── build_all.sh          คอมไพล์ทั้ง 4 สเก็ตช์
+│   ├── check_all.sh          ★ ตรวจทั้งโปรเจกต์ในคำสั่งเดียว (คอมไพล์ + เทสต์ + ตัวรู้จำใบหน้า)
 │   ├── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
 │   ├── monitor.sh            เปิด Serial Monitor (สลับไป host ให้เองถ้าอยู่ใน Flatpak)
 │   ├── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
@@ -280,6 +281,10 @@ cp firmware/esp32cam_node/secrets.h.example   firmware/esp32cam_node/secrets.h
 ## เริ่มใช้งาน
 
 ```sh
+# 0) ตรวจทั้งโปรเจกต์ในคำสั่งเดียว (แนะนำให้รันก่อนส่งงาน/ก่อนเดโม)
+./scripts/check_all.sh            # ครบ: ตัวรู้จำใบหน้า + เทสต์ backend + คอมไพล์ 4 สเก็ตช์
+./scripts/check_all.sh --quick    # เร็ว: ข้ามการคอมไพล์
+
 # 1) ทดสอบฮาร์ดแวร์ก่อน (สำคัญที่สุด)
 ./scripts/upload.sh selftest
 ~/.local/bin/arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
