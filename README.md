@@ -20,7 +20,9 @@
 ├── scripts/
 │   ├── install_toolchain.sh  ติดตั้ง arduino-cli + core + ไลบรารี + Node (ไม่ต้อง sudo)
 │   ├── build_all.sh          คอมไพล์ทั้ง 4 สเก็ตช์
-│   └── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
+│   ├── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
+│   ├── monitor.sh            เปิด Serial Monitor (สลับไป host ให้เองถ้าอยู่ใน Flatpak)
+│   └── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
 └── backend/
     ├── server.js           API เก็บ log + สถิติ (Node.js ไม่ต้องลง dependency)
     └── test.js             เทสต์ API (node --test backend/test.js)
@@ -122,6 +124,35 @@ Chip : 00688976  Flash: 4096 KB  Free heap: ~50 KB
 
 ยืนยันแล้ว: WiFi + NTP + เขียน RTC + Telegram Bot ส่งข้อความได้ + ระบบกัน IR ค้างทำงานจริง
 เหลือเรื่องเดียวคือ **ฮาร์ดแวร์ขา D7 ที่ยังอ่าน LOW ค้าง** (ดูวิธีไล่ด้านล่าง)
+
+### รอบที่ 3 — ทดสอบซ้ำด้วย toolchain ที่กู้คืนใหม่ (arduino-cli 1.6.0 / core 3.1.2)
+
+แฟลชผ่าน `flatpak-spawn --host` (ใน VS Code แบบ Flatpak เปิด `/dev/ttyUSB0` ตรง ๆ ไม่ได้) ทั้ง `01_selftest` และ `esp8266_medbox` สำเร็จ
+
+```
+[1/6] หา I2C bus
+  D1=SDA / D2=SCL      -> พบ 4 อุปกรณ์   <- คู่ขาที่ถูก (ยืนยันซ้ำ)
+  ..พบ 0x3C (OLED SSD1306) / 0x57 (EEPROM AT24C32) / 0x5F (ไม่รู้จัก*) / 0x68 (DS3231)
+[2/7] RTC: 2026-11-22 13:02:32 [OK] | OLED 0x3C [OK]
+[3/7] HX711: DT=D5 / SCK=D6 [OK]  raw -19962..933 (ต่างกัน 20895) -> คาลิเบรตต่อได้
+[4/7] IR: idle=0 -> [WARN] OUT ค้าง LOW ตลอด (ยังไม่หาย)
+[5/7] ปุ่ม: ไม่พบทั้งคู่ (รอบนี้ไม่มีคนกด — ไฟฟ้าปกติ btn_taken=1, btn_snooze=1 = ปล่อยอยู่)
+[6/7] WiFi: -62 dBm tintin_2.4GHz [OK]
+[7/7] A0 = 4 (ลอย — ยังไม่ต่อ divider ปกติ)
+สรุป: I2C OK / OLED OK / RTC OK / HX711 OK / IR -
+```
+
+`*` 0x5F เป็นอุปกรณ์จริงบนบัส (ตอบ ACK) แต่ไม่ตรงกับโมดูลที่รู้จัก — ไม่กระทบการทำงาน ถ้าสงสัยให้ถอดโมดูลทีละตัวแล้วสแกนซ้ำ
+
+firmware จริงรอบนี้:
+
+```
+[WiFi] OK  IP=192.168.1.115  RSSI=-69 dBm
+[TIME] NTP OK -> 2026-11-22 13:04:06 (UTC+7) -> เขียนลง RTC แล้ว
+[TG] sendMessage -> 200
+[READY] heap=41672 B
+```
+
 
 ### ถ้าอัปโหลดไม่ผ่าน (Timed out waiting for packet header)
 
@@ -230,6 +261,20 @@ cp firmware/esp32cam_node/secrets.h.example   firmware/esp32cam_node/secrets.h
 
 > `/dev/ttyUSB0` เป็นของกลุ่ม `uucp` — ถ้าอัปโหลดไม่ได้ให้ `sudo usermod -aG uucp $USER` แล้ว logout/login ใหม่
 
+### อ่าน Serial (สำคัญถ้าใช้ VS Code แบบ Flatpak)
+
+```sh
+./scripts/monitor.sh              # baude 115200 อัตโนมัติ (สลับไป host ให้เองถ้าอยู่ใน Flatpak)
+./scripts/monitor.sh /dev/ttyUSB0 115200
+```
+
+**กับดักที่เจอจริงตอนทดสอบ**
+- ใน Flatpak `/tmp` เป็น private → ไฟล์ที่ process ฝั่ง host เขียน (`> /tmp/x.log`) มองไม่เห็นจากใน sandbox ให้เขียนลง `$HOME` แทน
+- `arduino-cli upload/monitor` ใน sandbox เปิดพอร์ตไม่ได้ → ต้องเรียกผ่าน `flatpak-spawn --host` (สคริปต์ `monitor.sh`/`upload.sh` แจ้งเตือนไว้แล้ว)
+- ถ้าสั่งงานยาว ๆ ใน background ให้ใช้ `setsid nohup ...` ไม่งั้นพอ terminal ปิดจะโดน SIGHUP (แฟลชค้างกลางทาง rc=129)
+- DTR/RTS ของโมดูล FTDI บางตัวกลับขั้ว → ถ้าอยากรีเซ็ตบอร์ดเพื่อจับ log ตั้งแต่ boot ต้องลองทั้ง `dtr=0/1` (ตัวรีเซ็ตที่ใช้ตอนทดสอบเขียนด้วย stdlib ไว้ที่ `scripts/serial_reset_cap.py`)
+
+
 ## เริ่มใช้งาน
 
 ```sh
@@ -259,6 +304,11 @@ node --test backend/test.js
 - [x] แยกค่าลับออกจาก git (`secrets.h` + `.gitignore`) และ `git init` เก็บประวัติงานไว้แล้ว
 - [x] เทสต์ backend อัตโนมัติ 6 เคส (`node --test backend/test.js`) ผ่านทั้งหมด
 - [x] sketch ทดสอบฮาร์ดแวร์ + หาขา I2C อัตโนมัติ (แฟลชจริงแล้ว: I2C/OLED/RTC/WiFi ผ่าน)
+- [x] **แฟลชขึ้นบอร์ดจริงได้แล้ว** (`arduino-cli` ผ่าน `flatpak-spawn --host`) — selftest + medbox ผ่านทั้งคู่
+- [x] **ยืนยัน HX711 บนบอร์ดจริง** (DT=D5/SCK=D6, raw แปรผันตามน้ำหนัก) — เหลือคาลิเบรต
+- [x] **ยืนยัน Telegram ขาออก** (`sendMessage -> 200` ตอนบูต) + NTP → RTC ตรงเวลาไทย
+- [x] เพิ่ม `scripts/monitor.sh` (อ่าน Serial ได้ทั้งใน/นอก Flatpak) + `scripts/serial_reset_cap.py` (จับ log ตั้งแต่ boot แบบไม่ต้องใช้ pyserial)
+
 - [x] เฟิร์มแวร์หลักตาม flowchart.txt (ตารางยา, snooze 15 นาที, เตือนซ้ำ 3 นาที, timeout, หักยา, สรุปรายวัน)
 - [x] โหนดกล้อง ESP32-CAM (ต้องแฟลชแยกบอร์ด)
 - [x] backend REST ขนาดเล็ก (ทดสอบแล้ว: POST /api/events, GET /api/state, หน้าเว็บ, /api/face/verify)
