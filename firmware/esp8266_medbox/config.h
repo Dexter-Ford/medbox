@@ -48,7 +48,12 @@
 #define PIN_I2C_SCL     D2   // GPIO4  <-- SCL
 #define PIN_HX711_DT    D5   // GPIO14 <-- ยืนยันจาก self-test รอบ 2 (DT ต่อ D5)
 #define PIN_HX711_SCK   D6   // GPIO12 <-- SCK ต่อ D6 (สลับจากค่าตั้งต้นเดิม)
-#define PIN_IR_SENSOR   D7   // GPIO13 <-- IR sensor (D0 ของโมดูล) ใช้ยืนยันว่ามีคนมา -> ปิดเสียง
+#define PIN_IR_SENSOR   A0   // <-- IR sensor (OUT ของโมดูล) ย้ายจาก D7/GPIO13 มา A0
+                             //   เหตุผล: A0 เป็น ADC ไม่ใช่ขา strapping -> บูต/แฟลชได้เสมอ
+                             //   แม้สาย OUT ค้าง LOW/HIGH ก็ไม่ทำให้บอร์ดบูตไม่ขึ้น
+                             //   จะกลับไปใช้ D7: ตั้ง PIN_IR_SENSOR D7 + IR_USE_ANALOG 0
+#define IR_USE_ANALOG   1    // 1 = อ่านด้วย analogRead (ต้องใช้กับ A0) · 0 = digitalRead (ใช้กับ D7)
+#define IR_ANALOG_THRESHOLD 512  // analogRead มากกว่านี้ = HIGH (ว่าง) · น้อยกว่าหรือเท่า = LOW (มีคน)
 #define PIN_BUZZER      D8   // GPIO15 <-- ย้ายมาจาก D7 เพราะ D7 ให้ IR
                              //   GPIO15 ต้อง LOW ตอนบูต ซึ่งตรงกับ buzzer ที่ยังไม่ทำงาน = ปลอดภัย
                              //   ถ้าอยากคง buzzer ที่ D7 ให้สลับเป็น: PIN_IR_SENSOR D8 / PIN_BUZZER D7

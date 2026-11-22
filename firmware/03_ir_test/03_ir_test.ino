@@ -30,7 +30,10 @@
  */
 #include <Arduino.h>
 
-#define PIN_IR_SENSOR  D7   // GPIO13 — OUT ของโมดูล IR
+#define PIN_IR_SENSOR  A0   // ขา OUT ของโมดูล IR — ย้ายจาก D7 มา A0 (ดู IR_USE_ANALOG)
+                            //   กลับไป D7: ตั้ง PIN_IR_SENSOR D7 + IR_USE_ANALOG 0
+#define IR_USE_ANALOG  1    // 1 = analogRead(A0) > threshold = HIGH · 0 = digitalRead(D7)
+#define IR_ANALOG_THRESHOLD 512
 #define PIN_BUZZER     D8   // GPIO15 — beep ตอนตรวจพบ (ไม่ต่อก็ได้)
 // 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ตั้ง 1 ถ้าเสียงดังไม่หยุด)
 #define BUZZER_ACTIVE_LOW 0
@@ -43,7 +46,8 @@ uint32_t kConfirmMs  = 120;      // debounce เท่ากับ IR_CONFIRM_MS
 bool beepOn  = true;             // ปิดได้ด้วยคำสั่ง b
 bool printOn = true;             // หยุดบรรทัดสถานะได้ด้วยคำสั่ง p
 
-int      raw = -1;               // ค่าที่อ่านได้ล่าสุด
+int      raw = -1;               // ค่าที่อ่านได้ล่าสุด (HIGH/LOW)
+int      rawAnalog = 0;          // ค่าดิบจาก analogRead (ใช้เมื่อ IR_USE_ANALOG = 1)
 int      rawLast = -1;           // ค่าก่อนหน้า (ใช้จับการเปลี่ยน)
 uint32_t lastChangeMs = 0;       // เวลาที่ค่าดิบเริ่มเปลี่ยน (ใช้ debounce)
 uint32_t lastPrintMs  = 0;
@@ -56,6 +60,17 @@ bool     everHigh = false;       // เคยเห็น OUT = HIGH หรื�
 uint32_t nDetect = 0;            // จำนวนครั้งที่ตรวจพบ
 uint32_t nRelease = 0;           // จำนวนครั้งที่ปล่อย
 float    lowMs = 0, highMs = 0;  // เวลารวมของแต่ละระดับ
+
+// อ่านขา IR: analogRead เมื่อ IR_USE_ANALOG = 1 (A0) · digitalRead เมื่อใช้ D7
+int readIr() {
+#if IR_USE_ANALOG
+  rawAnalog = analogRead(PIN_IR_SENSOR);
+  return (rawAnalog > IR_ANALOG_THRESHOLD) ? HIGH : LOW;
+#else
+  rawAnalog = 0;
+  return digitalRead(PIN_IR_SENSOR);
+#endif
+}
 
 void menu() {
   Serial.println(F("--- คำสั่ง: p=หยุดพิมพ์ r=รีเซ็ต b=beep i=สลับขั้ว s=สรุป h=เมนู ---"));
@@ -83,8 +98,14 @@ void printStatus() {
   float t = (millis() - bootMs) / 1000.0f;
   float total = lowMs + highMs;
   if (total <= 0) total = 0.001f;
-  Serial.printf("[%7.2fs] OUT=%d %-4s state=%-5s detect=%lu low=%4.1fs (%2.0f%%)\n",
-                t, raw, raw ? "HIGH" : "LOW",
+#if IR_USE_ANALOG
+  char col[16];
+  snprintf(col, sizeof(col), "A0=%4d ", rawAnalog);
+#else
+  const char *col = "";
+#endif
+  Serial.printf("[%7.2fs] %sOUT=%d %-4s state=%-5s detect=%lu low=%4.1fs (%2.0f%%)\n",
+                t, col, raw, raw ? "HIGH" : "LOW",
                 present ? "มีคน" : "ว่าง",
                 (unsigned long)nDetect, lowMs, 100.0f * lowMs / total);
 }
@@ -101,11 +122,14 @@ void printSummary() {
     Serial.println(F("      ขั้นต่อไป: แฟลช esp8266_medbox -> สั่ง \"ทดสอบ\" ใน Telegram"));
   } else if (everLow && !everHigh) {
     Serial.println(F(" ผล: ไม่ผ่าน [WARN] OUT ค้าง LOW ตลอด"));
-    Serial.println(F("      -> ไฟเลี้ยงไม่พอ (ลองเลี้ยง 5V + divider 1k/2k)"));
-    Serial.println(F("      -> หมุน trimpot / ตรวจสาย OUT ว่าช็อตลง GND"));
+    Serial.println(F("      -> ไฟเลี้ยงไม่พอ (ลองเลี้ยง 5V) หรือ trimpot หมุนผิดทาง"));
+    Serial.println(F("      -> ตรวจสาย OUT ว่าช็อตลง GND / ลองถอด OUT ออกจากขา IR แล้วดูว่าเปลี่ยนเป็น HIGH ไหม"));
+#if IR_USE_ANALOG
+    Serial.println(F("      -> ดูค่า A0= ด้วย: ~0 = ไม่มีสัญญาณเข้าขาเลย (OUT ไม่ได้ต่อ/ไม่ได้ขับ HIGH)"));
+#endif
   } else if (everHigh && !everLow) {
     Serial.println(F(" ผล: ไม่ผ่าน [FAIL] ไม่เห็นการเปลี่ยนระดับเลย"));
-    Serial.println(F("      -> OUT ต่อผิดขา (ต้อง D7) / บังไม่ตรงด้านหน้า / trimpot ไกลเกิน"));
+    Serial.println(F("      -> OUT ต่อผิดขา / บังไม่ตรงด้านหน้า / trimpot ไกลเกิน"));
     Serial.println(F("      -> ถ้าโมดูลกลับขั้ว (ว่าง=LOW) ให้กด i หรือตั้ง IR_ACTIVE_LOW false"));
   } else {
     Serial.println(F(" ผล: ยังไม่มีข้อมูลพอ — เอามือบังหน้าเซนเซอร์ 3-5 ซม. แล้วปล่อย 2-3 ครั้ง"));
@@ -152,25 +176,33 @@ void setup() {
   buzzerIdle();                      // เงียบก่อน (ถ้า BUZZER_ACTIVE_LOW=1 จะขับ HIGH)
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, LOW);
+#if !IR_USE_ANALOG
   pinMode(PIN_IR_SENSOR, INPUT_PULLUP);
+#endif
 
   bootMs = millis();
-  raw = rawLast = digitalRead(PIN_IR_SENSOR);
+  raw = rawLast = readIr();
   lastChangeMs = lastTickMs = lastPrintMs = millis();
   present = (raw == (irActiveLow ? LOW : HIGH));
 
   Serial.println();
+#if IR_USE_ANALOG
+  Serial.println(F("=== MedBox: IR sensor test (A0 / analog) ==="));
+  Serial.println(F("  ต่อ: VCC->3V3 (หรือ VIN 5V)  GND->G  OUT->A0"));
+  Serial.println(F("  ไม่มี pull-up ภายใน A0 -> ถ้า OUT ลอย ค่าจะอ่านได้ราว 0 = LOW"));
+#else
   Serial.println(F("=== MedBox: IR sensor test (D7 / GPIO13) ==="));
   Serial.println(F("  ต่อ: VCC->3V3 (หรือ 5V+VIN พร้อม divider 1k/2k)  GND->G  OUT->D7"));
+#endif
   Serial.printf("  logic: %s | debounce %lu ms\n",
                 irActiveLow ? "active LOW (ไม่มีคน=HIGH)" : "active HIGH (ไม่มีคน=LOW)",
                 (unsigned long)kConfirmMs);
-  Serial.printf("  ค่าตอนบูต OUT=%d -> %s\n", raw,
+  Serial.printf("  ค่าตอนบูต OUT=%d (A0=%d) -> %s\n", raw, rawAnalog,
                 present ? "อ่านว่า \"มีคน\"" : "อ่านว่า \"ว่าง\" (ปกติ)");
   if (present) {
     Serial.println(F("  !! ถ้าไม่มีอะไรอยู่หน้าเซนเซอร์ = ผิดปกติ ให้ตรวจ:"));
-    Serial.println(F("     ไฟเลี้ยงไม่พอ (3.3V -> ลอง 5V+divider) / trimpot / สาย OUT ช็อต GND"));
-    Serial.println(F("     ถอดสาย OUT ออกจาก D7 แล้วยังขึ้น OUT=0 -> ปัญหาที่ขา D7/สาย ไม่ใช่เซนเซอร์"));
+    Serial.println(F("     ไฟเลี้ยงไม่พอ (3.3V -> ลอง 5V) / trimpot / สาย OUT ช็อต GND"));
+    Serial.println(F("     ถอดสาย OUT ออกจากขา IR แล้วยังขึ้น OUT=0 -> ปัญหาที่ขา/สาย ไม่ใช่เซนเซอร์"));
   }
   Serial.println(F("  >>> เอามือบังหน้าเซนเซอร์ 3-5 ซม. แล้วปล่อย สลับกัน 2-3 ครั้ง"));
   menu();
@@ -179,7 +211,7 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
-  raw = digitalRead(PIN_IR_SENSOR);
+  raw = readIr();
 
   // สะสมเวลาตามระดับดิบ (เอาไว้ดู % เวลาที่ตรวจพบ + ตรวจว่าเคยเห็นครบทั้ง 2 ระดับ)
   float dt = (now - lastTickMs) / 1000.0f;

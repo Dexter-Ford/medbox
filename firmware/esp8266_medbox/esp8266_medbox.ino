@@ -125,12 +125,24 @@ uint32_t irLowSinceMs = 0;      // เวลาที่เริ่มอ่า
 uint32_t irRearmMs   = 0;       // เวลาที่คนเดินออก (ไว้หน่วงก่อนกลับมาเตือน)
 uint32_t lastIrLogMs = 0;
 
+// อ่านค่าดิบของขา IR (รองรับทั้ง D7 = digital และ A0 = analog)
+int irReadRaw() {
+#if IR_USE_ANALOG
+  return (analogRead(PIN_IR_SENSOR) > IR_ANALOG_THRESHOLD) ? HIGH : LOW;
+#else
+  return digitalRead(PIN_IR_SENSOR);
+#endif
+}
+
 void irBegin() {
 #if IR_ENABLED
-  pinMode(PIN_IR_SENSOR, INPUT_PULLUP);   // pull-up ภายในกันขาลอย: ถ้าไม่ได้ต่อโมดูล IR จะอ่าน HIGH = ไม่มีคน
-  int v = digitalRead(PIN_IR_SENSOR);
+#if !IR_USE_ANALOG
+  pinMode(PIN_IR_SENSOR, INPUT_PULLUP);   // pull-up ภายในกันขาลอย (เฉพาะขาดิจิทัล)
+#endif
+  int v = irReadRaw();
   irPresent = (v == (IR_ACTIVE_LOW ? LOW : HIGH));
-  Serial.printf("[IR] เริ่มทำงาน ขา %d (idle=%d, %s)\n", PIN_IR_SENSOR, v,
+  Serial.printf("[IR] เริ่มทำงาน ขา %d (%s, idle=%d, %s)\n", PIN_IR_SENSOR,
+                IR_USE_ANALOG ? "analog" : "digital", v,
                 IR_ACTIVE_LOW ? "active LOW" : "active HIGH");
   if (irPresent) {
     Serial.println(F("[IR] !! อ่านค่า \"มีคน\" ตั้งแต่เปิดเครื่อง - ถ้าไม่ควรมีคน ให้ตรวจสาย OUT/GND/trimpot"));
@@ -147,7 +159,7 @@ bool irPoll() {
 #if IR_ENABLED
   static int      lastRaw = -1;
   static uint32_t lastChange = 0;
-  int v = digitalRead(PIN_IR_SENSOR);
+  int v = irReadRaw();
   if (v != lastRaw) { lastRaw = v; lastChange = millis(); return irPresent; }
   if (millis() - lastChange < IR_CONFIRM_MS) return irPresent;
   bool now = (v == (IR_ACTIVE_LOW ? LOW : HIGH));

@@ -24,7 +24,9 @@
 #define PIN_I2C_SCL    D2   // GPIO4
 #define PIN_HX711_DT   D5   // GPIO14 (ยืนยันจาก self-test รอบ 2: DT=D5 / SCK=D6)
 #define PIN_HX711_SCK  D6   // GPIO12
-#define PIN_IR_SENSOR  D7   // GPIO13 (โมดูล IR: ไม่มีคน=HIGH, มีคน=LOW)
+#define PIN_IR_SENSOR  A0   // <- IR sensor (OUT ของโมดูล) ย้ายจาก D7 มา A0
+#define IR_USE_ANALOG  1    // 1 = analogRead(A0) · 0 = digitalRead (ใช้กับ D7)
+#define IR_ANALOG_THRESHOLD 512  // analogRead > 512 = HIGH (ว่าง)
 #define PIN_BUZZER     D8   // GPIO15 (ย้ายจาก D7 ให้ IR)
 // 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ตั้ง 1 ถ้าเสียงดังไม่หยุด)
 #define BUZZER_ACTIVE_LOW 0
@@ -231,20 +233,36 @@ void testHX711() {
 
 bool gIrOk = false;
 
+// อ่านขา IR: analogRead เมื่อ IR_USE_ANALOG = 1 (A0) · digitalRead เมื่อใช้ D7
+int irReadRaw() {
+#if IR_USE_ANALOG
+  return (analogRead(PIN_IR_SENSOR) > IR_ANALOG_THRESHOLD) ? HIGH : LOW;
+#else
+  return digitalRead(PIN_IR_SENSOR);
+#endif
+}
+
 void testIR() {
   sep();
   Serial.println(F("[4/7] ทดสอบ IR sensor (10 วินาที)"));
   Serial.println(F("      >>> เอามือโบกหน้าเซนเซอร์ 2-3 ครั้ง"));
+#if IR_USE_ANALOG
+  int idleAnalog = analogRead(PIN_IR_SENSOR);
+  int idle = irReadRaw();
+  Serial.printf("  ขาที่ใช้ = A0 (analog) | ค่าดิบ A0=%d -> OUT=%d (%s)\n", idleAnalog, idle,
+                idle == LOW ? "LOW = กำลังตรวจพบ" : "HIGH = ว่าง");
+#else
   pinMode(PIN_IR_SENSOR, INPUT_PULLUP);  // pull-up ภายในกันขาลอย (ถ้าไม่ได้ต่อโมดูลจะอ่าน HIGH = ว่าง)
-  int idle = digitalRead(PIN_IR_SENSOR);
-  Serial.printf("  ค่าตอนเริ่ม = %d (%s)\n", idle,
+  int idle = irReadRaw();
+  Serial.printf("  ขาที่ใช้ = D7 (digital) | ค่าตอนเริ่ม = %d (%s)\n", idle,
                 idle == LOW ? "LOW = กำลังตรวจพบสิ่งกีดขวาง" : "HIGH = ว่าง");
+#endif
 
   bool seen = false;
   int last = idle;
   uint32_t t0 = millis();
   while (millis() - t0 < 10000) {
-    int v = digitalRead(PIN_IR_SENSOR);
+    int v = irReadRaw();
     if (v != last) {
       Serial.printf("  IR -> %s (t=%.1f s)\n",
                     v == LOW ? "LOW (ตรวจพบ)" : "HIGH (ว่าง)", (millis() - t0) / 1000.0);
@@ -259,10 +277,10 @@ void testIR() {
   } else if (idle == LOW) {
     Serial.println(F("  [WARN] OUT ค้างที่ LOW ตลอด -> โมดูลอาจไม่มีไฟเลี้ยง หรือขั้วกลับ"));
     Serial.println(F("         (ถ้าไม่มีคนแล้วยัง LOW = ปรับ trimpot หรือเซนเซอร์เสีย)"));
-    Serial.println(F("         หมายเหตุ: ถ้ายังไม่ได้ต่อโมดูล IR ขา D7 จะลอย = อ่าน LOW"));
+    Serial.println(F("         หมายเหตุ: A0 ไม่มี pull-up ภายใน ถ้า OUT ไม่ได้ต่อ = อ่าน LOW"));
   } else {
     Serial.println(F("  [FAIL] ไม่เห็นการเปลี่ยนแปลงของสัญญาณ"));
-    Serial.println(F("         ตรวจ: VCC=3.3V/5V ตามโมดูล, GND ร่วม, OUT->D7 (GPIO13)"));
+    Serial.println(F("         ตรวจ: VCC=3.3V/5V ตามโมดูล, GND ร่วม, OUT->A0"));
     Serial.println(F("         หมุน trimpot บนโมดูลให้ LED ติดตอนเอามือบัง (ระยะ ~2-15 ซม.)"));
     Serial.println(F("         ถ้าโมดูลของคุณกลับขั้ว (ว่าง=LOW) ให้ตั้ง IR_ACTIVE_LOW false ใน config.h"));
   }
@@ -391,5 +409,5 @@ void loop() {
   last = millis();
   Serial.printf("[alive] heap=%u B  btn_taken=%d  btn_snooze=%d  IR=%d  A0=%d\n",
                 ESP.getFreeHeap(), digitalRead(PIN_BTN_TAKEN), digitalRead(PIN_BTN_SNOOZE),
-                digitalRead(PIN_IR_SENSOR), analogRead(A0));
+                irReadRaw(), analogRead(A0));
 }

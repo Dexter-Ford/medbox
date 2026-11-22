@@ -11,7 +11,7 @@
 | RTC DS3231 SCL | D2 | GPIO4 | |
 | HX711 DT (DOUT) | D5 | GPIO14 | **ยืนยันจาก self-test รอบ 2** (ค่าตั้งต้นเดิม D6 ไม่ตอบ) |
 | HX711 SCK | D6 | GPIO12 | ต้องสลับกับ DT ตามที่วัดได้จริง |
-| IR sensor OUT | D7 | GPIO13 | โมดูล IR: **ไม่มีคน = HIGH, มีคน = LOW** (มี trimpot ปรับระยะ) — ขาใช้ `INPUT_PULLUP`; **ต่อจริงแล้ว: VCC→3V3, GND→G, OUT→D7** แต่เลี้ยง 3.3V แล้ว **OUT ค้าง LOW** (FC-51 ต้องการ ~5V) → เลี้ยง 5V จาก VIN แล้วลดสัญญาณด้วย divider 1k+2k ก่อนเข้า D7 (GPIO ทนได้ ~3.6V). ทดสอบด้วย `./scripts/upload.sh irtest`. **สถานะล่าสุด: ยังไม่ผ่าน — firmware ปิดใช้ IR อัตโนมัติหลังค้าง 2 นาที** |
+| IR sensor OUT | **A0** (เดิม D7) | ADC | โมดูล IR: **ไม่มีคน = HIGH, มีคน = LOW** · **ย้ายจาก D7/GPIO13 มา A0** เพราะ D7 อ่าน LOW ค้าง (สงสัยขา/สาย) และ A0 ไม่ใช่ขา strapping → บูต/แฟลชได้เสมอแม้สายค้าง LOW · ตั้ง `IR_USE_ANALOG 1` + `IR_ANALOG_THRESHOLD 512` (ค่า `A0=0` = ไม่มีสัญญาณเข้าขา, `A0≈1023` = OUT ขับ HIGH) · ต่อ: VCC→3V3 (หรือ 5V), GND→G, OUT→A0 (**A0 ไม่มี pull-up ภายใน**, ห้ามเกิน 3.3V เข้าขา A0) · กลับไป D7: `PIN_IR_SENSOR D7` + `IR_USE_ANALOG 0` · ทดสอบด้วย `./scripts/upload.sh irtest` · **สถานะ: ยังไม่ผ่าน (รอทดสอบที่ A0)** |
 | Buzzer + | D8 | GPIO15 | ย้ายมาจาก D7 ให้ IR — GPIO15 ต้อง LOW ตอน boot ซึ่งตรงกับ buzzer ที่ยังไม่ทำงาน (ผ่าน TR ถ้ากินกระแส > 20mA) |
 | LED + | D4 | GPIO2 | R 220–330Ω ลง GND (มี LED บนบอร์ดขนานอยู่แล้ว) |
 | ปุ่ม "รับยา" | D0 | GPIO16 | **ต้องมี R pull-up 10k ภายนอก** (GPIO16 ไม่มี pull-up ภายใน) |
