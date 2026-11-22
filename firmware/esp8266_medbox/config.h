@@ -53,7 +53,8 @@
                              //   แม้สาย OUT ค้าง LOW/HIGH ก็ไม่ทำให้บอร์ดบูตไม่ขึ้น
                              //   จะกลับไปใช้ D7: ตั้ง PIN_IR_SENSOR D7 + IR_USE_ANALOG 0
 #define IR_USE_ANALOG   1    // 1 = อ่านด้วย analogRead (ต้องใช้กับ A0) · 0 = digitalRead (ใช้กับ D7)
-#define IR_ANALOG_THRESHOLD 512  // analogRead มากกว่านี้ = HIGH (ว่าง) · น้อยกว่าหรือเท่า = LOW (มีคน)
+#define IR_ANALOG_THRESHOLD 512  // (ใช้เมื่อ IR_ANALOG_AUTO_BASELINE false) analogRead > นี้ = HIGH (ว่าง)
+                                 //   ★ ปกติไม่ต้องใช้ค่านี้แล้ว ปล่อยให้ auto-baseline วัดเองด้านล่าง
 #define PIN_BUZZER      D8   // GPIO15 <-- ย้ายมาจาก D7 เพราะ D7 ให้ IR
                              //   GPIO15 ต้อง LOW ตอนบูต ซึ่งตรงกับ buzzer ที่ยังไม่ทำงาน = ปลอดภัย
                              //   ถ้าอยากคง buzzer ที่ D7 ให้สลับเป็น: PIN_IR_SENSOR D8 / PIN_BUZZER D7
@@ -66,10 +67,22 @@
 // โมดูล IR แบบที่ใช้ในตัวอย่าง (IR_Sensor_example1) : ไม่มีคน = HIGH, มีคน = LOW
 #define IR_ACTIVE_LOW        true    // true = ตรวจพบเมื่ออ่านได้ LOW
 #define IR_CONFIRM_MS        120     // กันกระพริบ/เสียงรบกวน
-#define IR_ANALOG_HYST       120     // ★ hysteresis (เฉพาะ IR_USE_ANALOG): กันค่าแกว่งรอบ threshold แล้วสถานะสลับไปมา
-                                     //   ทำให้เสียง "กระตุก/เปลี่ยนระดับ" และ log ir_present/ir_absent ถี่มาก
+
+// ★★ วิธีตรวจ "มีคน" บนขา analog (A0) — 2 โหมด
+//   โหมด A (แนะนำ, ค่าเริ่มต้น): auto-baseline — ตอนบูตจำค่า A0 ตอน "ยังไม่มีคน" ไว้ แล้วเทียบว่าค่า
+//           เปลี่ยนไปจากเดิมมากน้อยแค่ไหน (ไม่ต้องรู้ค่า absolute, ไม่สนว่าค่าจะลดหรือเพิ่มตอนมีคน)
+//   โหมด B (เดิม): เทียบกับ IR_ANALOG_THRESHOLD ตายตัว ± IR_ANALOG_HYST — ใช้เมื่อรู้ค่าจริงแล้วและค่านิ่ง
+#define IR_ANALOG_AUTO_BASELINE true // ★ true = วัด baseline เองตอนบูต (ทนกว่า ใช้ได้กับทุกโมดูล)
+                                     //   ข้อควรระวัง: 0.5 วิแรกตอนเปิดเครื่องอย่าเอามือ/ของบังหน้าเซนเซอร์
+#define IR_ANALOG_DELTA      150     // (โหมด A) ค่า A0 ต่างจาก baseline เกินกี่หน่วย = "มีคน"
+                                     //   ดูค่าจริงได้จาก log `[IR] A0=.. b=.. d=..` (เปิดด้วย IR_DEBUG_LOG)
+                                     //   ถ้าบังมือแล้ว d ขึ้นแค่ ~40-80 ให้ลดค่านี้ (เช่น 40) · ถ้า noise เยอะให้เพิ่ม
+#define IR_ANALOG_EXIT_PCT   50      // (โหมด A) ออกจาก "มีคน" เมื่อ diff ต่ำกว่า DELTA x 50% (กันกระพริบ)
+#define IR_ANALOG_HYST       120     // (โหมด B เท่านั้น) ± รอบ threshold กันค่าแกว่งแล้วสถานะสลับไปมา
                                      //   ตอนไม่มีคนต้องสว่างกว่า 512+120 / ตอนมีคนต้องมืดกว่า 512-120 กว่าจะสลับ
                                      //   ถ้าเซนเซอร์ยังสั่นอยู่ ให้เพิ่มเป็น 200 (หรือปรับ trimpot ให้ idle ≈ 1024, มือบัง ≈ 10)
+#define IR_DEBUG_LOG         true    // พิมพ์ `[IR] A0=.. b=.. d=..` ทุก 1 วิ (เปิดตอนจูน/แก้ปัญหา, ปิดตอนใช้งานจริง)
+
 #define IR_REARM_MS          5000UL  // (ใช้เมื่อ IR_SILENCE_LATCH = false) คนเดินออกแล้วเงียบเกิน 5 วิ -> กลับมาเตือนใหม่
 #define IR_SILENCE_LATCH     true    // ★ true = บังมือแล้ว "ปิดเสียงค้าง" จนกว่าจะกด "รับยา"/"snooze" หรือครบเวลา
                                      //   ถอยมือออกแล้วเสียงไม่กลับมาเอง (พฤติกรรมที่ต้องการ: บังแล้วหยุดเลย)
@@ -144,11 +157,17 @@ struct Btn {
 #define MAX_FACE_TRIES       3
 #define DAILY_SUMMARY_HOUR   21
 #define BUZZER_FREQ_HZ       2300
-// ขั้วของบัซเซอร์ที่ D8:
-//   0 = ดังเมื่อขา HIGH (ปกติ / บัซเซอร์ 2 ขา / โมดูล active-HIGH)
-//   1 = โมดูล trigger ด้วย LOW (I-O = LOW แล้วดัง) -> ตอนเงียบจะขับ D8 เป็น HIGH
-// ถ้าเจอ "เสียงดังไม่หยุด" ให้ตั้งเป็น 1 (หรือหาให้ชัดด้วย firmware/04_buzzer_test ก่อน)
-#define BUZZER_ACTIVE_LOW    0
+// ขั้วของบัซเซอร์ที่ D8 (★ ยืนยันจากของจริงบนกล่องนี้ 22 พ.ย. 2569 — ค่าที่ใช้จริงคือ 1):
+//   0 = ดังเมื่อขา HIGH (บัซเซอร์ 2 ขาแบบ passive / โมดูล active-HIGH)
+//       -> ตอนเงียบใช้ noTone() (ESP8266 core จะ digitalWrite(pin, LOW) ให้เอง)
+//   1 = โมดูล trigger ด้วย LOW (I-O = LOW แล้วดัง) -> ตอนเงียบต้อง "ขับ D8 เป็น HIGH"
+//
+// หลักฐานที่สรุปว่าเป็นแบบ 1 (active-LOW):
+//   - สั่ง "เงียบ" แล้วได้ยินเสียงยาวต่อเนื่อง (noTone() ดึงขาลง LOW -> โมดูลดัง)
+//   - สั่ง "เตือน" ด้วย tone() ขาจะสลับ HIGH/LOW -> ได้ยิน "เสียงเปลี่ยน/กระตุก" ไม่ใช่เสียงสนั่น
+//   - firmware/04_buzzer_test บูตมาเงียบ (มันขับ HIGH ตอน idle) = ตรงกับนิยาม active-LOW
+// โหมด 1 จะ "ขับระดับตรงๆ" (LOW=ดัง, HIGH=เงียบ) ไม่เรียก tone() เพราะโมดูลมีออสซิลเลเตอร์ในตัว
+#define BUZZER_ACTIVE_LOW    1
 #define LED_BLINK_MS         400
 
 // ===================== ตัวเลือกขั้นสูง =====================

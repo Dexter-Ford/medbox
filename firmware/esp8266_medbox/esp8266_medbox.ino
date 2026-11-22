@@ -77,10 +77,9 @@ DateTime nowTime() {
 uint16_t minutesOfDay(const DateTime &d) { return d.hour() * 60 + d.minute(); }
 int32_t  dayKeyOf(const DateTime &d) { return (int32_t)d.year() * 10000 + d.month() * 100 + d.day(); }
 
-// BUZZER_ACTIVE_LOW = 0 : ดังเมื่อขา HIGH (ใช้ tone())
-// BUZZER_ACTIVE_LOW = 1 : โมดูล trigger ด้วย LOW -> ตอนเงียบต้องขับ D8 เป็น HIGH
-//                          (tone() ยังใช้ได้ เพราะขาจะสลับ HIGH/LOW = โมดูลดังเป็นจังหวะ)
-// ★ เรียกซ้ำได้ปลอดภัย: จำสถานะไว้ เรียก tone()/noTone() เฉพาะตอนเปลี่ยนสถานะ
+// BUZZER_ACTIVE_LOW = 0 : ดังเมื่อขา HIGH -> ใช้ tone() (บัซเซอร์ 2 ขา/โมดูล active-HIGH)
+// BUZZER_ACTIVE_LOW = 1 : โมดูล trigger ด้วย LOW -> LOW=ดัง / HIGH=เงียบ (ขับระดับตรงๆ)
+// ★ เรียกซ้ำได้ปลอดภัย: จำสถานะไว้ เปลี่ยนขาเฉพาะตอนสถานะเปลี่ยน
 //   (เดิมเรียก tone() ทุก loop ทำให้ waveform รีสตาร์ทตลอด -> เสียงเพี้ยน/กระตุก เหมือน "เสียงเปลี่ยน")
 void buzzer(bool on) {
   static bool last = false;
@@ -89,17 +88,22 @@ void buzzer(bool on) {
   known = true;
   last = on;
 #if BUZZER_ACTIVE_LOW
+  // active-LOW: LOW = ดัง (เสียงจากออสซิลเลเตอร์ในโมดูล) · HIGH = เงียบ
+  // ★ ขับระดับตรงๆ ไม่ใช้ tone()/noTone():
+  //   noTone() ของ core ESP8266 = stopWaveform() + digitalWrite(pin, 0) -> ขา LOW
+  //   ซึ่งกับโมดูล active-LOW คือ "สั่งให้ดัง"  -> นี่คือสาเหตุ "บังแล้ว buzzer ไม่ดับ/ดังยาว"
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, on ? LOW : HIGH);
+#else
   if (on) {
     pinMode(PIN_BUZZER, OUTPUT);
     tone(PIN_BUZZER, BUZZER_FREQ_HZ);
   } else {
     noTone(PIN_BUZZER);
+    // ★ กันขาลอยค้าง HIGH: ขับ LOW ให้ชัด (active-HIGH = เงียบ)
     pinMode(PIN_BUZZER, OUTPUT);
-    digitalWrite(PIN_BUZZER, HIGH);      // LOW-trigger = เงียบ
+    digitalWrite(PIN_BUZZER, LOW);
   }
-#else
-  if (on) tone(PIN_BUZZER, BUZZER_FREQ_HZ);
-  else    noTone(PIN_BUZZER);
 #endif
 }
 
@@ -132,15 +136,60 @@ uint32_t irLowSinceMs = 0;      // เวลาที่เริ่มอ่า
 uint32_t irRearmMs   = 0;       // เวลาที่คนเดินออก (ไว้หน่วงก่อนกลับมาเตือน)
 uint32_t irSilencedMs = 0;      // เวลาที่เริ่มปิดเสียงด้วย IR (ใช้กับ IR_SILENCE_LATCH)
 uint32_t lastIrLogMs = 0;
+int      irBaseline   = -1;     // ค่า A0 ตอน "ยังไม่มีคน" (วัดเองตอนบูต — โหมด auto-baseline)
+int      irLastAnalog = 0;      // ค่าดิบ A0 ล่าสุด (สำหรับ log/วินิจฉัย)
+uint32_t lastIrDebugMs = 0;
+uint8_t  irRecalCount  = 0;     // วัด baseline ใหม่ไปแล้วกี่ครั้ง (กันวัดซ้ำไม่จบ)
+
+// แปลง "มีคน/ไม่มีคน" -> ระดับขา ตามขั้วของโมดูล (IR_ACTIVE_LOW)
+int irLevel(bool present) {
+  return present ? (IR_ACTIVE_LOW ? LOW : HIGH) : (IR_ACTIVE_LOW ? HIGH : LOW);
+}
+
+// วัด baseline: ค่า A0 ตอนยังไม่มีใครอยู่หน้ากล่อง
+// ใช้ค่ามัธยฐาน (median) ของ 41 ตัวอย่าง ใน ~400 ms -> ทน noise/spike ได้ดีกว่าค่าเฉลี่ย
+void irCalibrateBaseline() {
+#if IR_USE_ANALOG && IR_ANALOG_AUTO_BASELINE && IR_ENABLED
+  int s[41];
+  for (int i = 0; i < 41; i++) { s[i] = analogRead(PIN_IR_SENSOR); delay(10); }
+  for (int i = 1; i < 41; i++) {          // insertion sort (41 ตัวเล็กมาก)
+    int k = s[i], j = i - 1;
+    while (j >= 0 && s[j] > k) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = k;
+  }
+  irBaseline = s[20];
+  Serial.printf("[IR] baseline A0 = %d (min=%d max=%d)\n", irBaseline, s[0], s[40]);
+  // ★ ค่า 1024 = OUT อยู่ที่ระดับ 3.3V (ไม่มีคน) = ปกติของโมดูลนี้ (ไม่ใช่ความผิดพลาด)
+  if (irBaseline < 40) {
+    Serial.println(F("[IR] !! baseline ต่ำผิดปกติ (~0) — OUT อาจถูกดึงลง GND หรือยังไม่ได้ต่อสาย"));
+    Serial.println(F("[IR]    ตรวจสาย OUT->A0 / GND / VCC แล้วหมุน trimpot ให้ LED ติดตอนเอามือบัง"));
+  } else if (irBaseline >= 1000) {
+    Serial.println(F("[IR] baseline อยู่ระดับสูงสุด (OUT ~3.3V) = ปกติ · เอามือบังแล้วค่าต้องลดลงมากกว่า delta"));
+  }
+#else
+  irBaseline = -1;
+#endif
+}
 
 // อ่านค่าดิบของขา IR (รองรับทั้ง D7 = digital และ A0 = analog)
 int irReadRaw() {
 #if IR_USE_ANALOG
   int a = analogRead(PIN_IR_SENSOR);
-  // hysteresis: ตอน "ไม่มีคน" ต้องมืดลงชัด ๆ กว่าจะนับว่ามีคน / ตอน "มีคน" ต้องสว่างขึ้นชัด ๆ กว่าจะนับว่าว่าง
-  // (กันค่าที่แกว่งรอบ threshold ทำให้ irPresent สลับไปมา -> เสียงกระตุก + log ถี่)
+  irLastAnalog = a;
+#if IR_ANALOG_AUTO_BASELINE
+  if (irBaseline >= 0) {
+    int diff  = (a > irBaseline) ? (a - irBaseline) : (irBaseline - a);
+    int enter = IR_ANALOG_DELTA;
+    int exitD = (IR_ANALOG_DELTA * IR_ANALOG_EXIT_PCT) / 100;
+    // มีคนค้างอยู่แล้ว -> ต้องกลับมาใกล้ baseline จริง ๆ กว่าจะนับว่าว่าง (hysteresis)
+    return irLevel(diff >= (irPresent ? exitD : enter));
+  }
+  return irLevel(false);              // ยังไม่วัด baseline -> ถือว่ายังไม่มีคน
+#else
+  // hysteresis: ค่าแกว่งรอบ threshold ไม่ให้สถานะสลับไปมา (เสียงกระตุก + log ถี่)
   int th = IR_ANALOG_THRESHOLD + (irPresent ? IR_ANALOG_HYST : -IR_ANALOG_HYST);
   return (a > th) ? HIGH : LOW;
+#endif
 #else
   return digitalRead(PIN_IR_SENSOR);
 #endif
@@ -151,11 +200,18 @@ void irBegin() {
 #if !IR_USE_ANALOG
   pinMode(PIN_IR_SENSOR, INPUT_PULLUP);   // pull-up ภายในกันขาลอย (เฉพาะขาดิจิทัล)
 #endif
+  irCalibrateBaseline();
   int v = irReadRaw();
-  irPresent = (v == (IR_ACTIVE_LOW ? LOW : HIGH));
+  irPresent = (v == irLevel(true));
+#if IR_USE_ANALOG && IR_ANALOG_AUTO_BASELINE
+  Serial.printf("[IR] เริ่มทำงาน ขา %d (analog | baseline=%d delta=%d exit=%d%% | %s)\n",
+                PIN_IR_SENSOR, irBaseline, IR_ANALOG_DELTA, IR_ANALOG_EXIT_PCT,
+                IR_ACTIVE_LOW ? "active LOW" : "active HIGH");
+#else
   Serial.printf("[IR] เริ่มทำงาน ขา %d (%s, idle=%d, %s)\n", PIN_IR_SENSOR,
                 IR_USE_ANALOG ? "analog" : "digital", v,
                 IR_ACTIVE_LOW ? "active LOW" : "active HIGH");
+#endif
   if (irPresent) {
     Serial.println(F("[IR] !! อ่านค่า \"มีคน\" ตั้งแต่เปิดเครื่อง - ถ้าไม่ควรมีคน ให้ตรวจสาย OUT/GND/trimpot"));
     Serial.printf("[IR] ถ้าค่าค้างเกิน %lu วิ ระบบจะปิดการใช้ IR อัตโนมัติ (กันเสียงเตือนถูกปิดตลอด)\n",
@@ -172,9 +228,21 @@ bool irPoll() {
   static int      lastRaw = -1;
   static uint32_t lastChange = 0;
   int v = irReadRaw();
+
+#if IR_DEBUG_LOG
+  // log ค่าดิบทุก 1 วิ -> ใช้จูน/ตรวจว่าบังมือแล้วค่าวิ่งจริงไหม
+  if (millis() - lastIrDebugMs >= 1000) {
+    lastIrDebugMs = millis();
+    int diff = (irBaseline >= 0) ? (irLastAnalog > irBaseline ? irLastAnalog - irBaseline
+                                                             : irBaseline - irLastAnalog) : -1;
+    Serial.printf("[IR] A0=%4d b=%4d d=%4d %s\n", irLastAnalog, irBaseline, diff,
+                  irPresent ? "PRESENT" : "clear");
+  }
+#endif
+
   if (v != lastRaw) { lastRaw = v; lastChange = millis(); return irPresent; }
   if (millis() - lastChange < IR_CONFIRM_MS) return irPresent;
-  bool now = (v == (IR_ACTIVE_LOW ? LOW : HIGH));
+  bool now = (v == irLevel(true));
   if (now != irPresent) {
     irPresent = now;
     Serial.printf("[IR] %s\n", now ? "ตรวจพบคน" : "ไม่พบคนแล้ว");
@@ -232,17 +300,29 @@ void handleIr() {
   if (irPresent && !inAlarm && !irDisabled) {
     if (irLowSinceMs == 0) irLowSinceMs = millis();
     else if (millis() - irLowSinceMs >= IR_STUCK_MS) {
-      irDisabled = true;
-      if (irSilenced) irResumeAlarm();     // คืนเสียงเตือนทันที
-      String m = "⚠️ เซนเซอร์ IR อ่านค่า \"มีคน\" ค้างต่อเนื่อง — ปิดการใช้ IR ชั่วคราว "
-                 "เพื่อไม่ให้เสียงเตือนถูกปิดตลอดเวลา\nตรวจสาย/trimpot หรือถอดโมดูลออก";
-      tgSend(m);
-      logEvent("ir_stuck", m);
-      Serial.println("[IR] ค่าค้าง (LOW ต่อเนื่อง) -> ปิดฟังก์ชันปิดเสียงด้วย IR");
-      updateDisplay();
+      // ก่อนปิด IR ลองวัด baseline ใหม่ก่อน (อาจมีของวางบังหน้าเซนเซอร์ตอนบูต ทำให้ baseline เพี้ยน)
+      if (IR_ANALOG_AUTO_BASELINE && irRecalCount < 2) {
+        irRecalCount++;
+        int old = irBaseline;
+        irLowSinceMs = 0;
+        irCalibrateBaseline();
+        Serial.printf("[IR] วัด baseline ใหม่ (%d -> %d) ครั้งที่ %u\n", old, irBaseline, irRecalCount);
+        logEvent("ir_recal", "วัด baseline ของ IR ใหม่ (ค่าเดิมทำให้อ่านเป็น \"มีคน\" ค้าง)");
+        updateDisplay();
+      } else {
+        irDisabled = true;
+        if (irSilenced) irResumeAlarm();     // คืนเสียงเตือนทันที
+        String m = "⚠️ เซนเซอร์ IR อ่านค่า \"มีคน\" ค้างต่อเนื่อง — ปิดการใช้ IR ชั่วคราว "
+                   "เพื่อไม่ให้เสียงเตือนถูกปิดตลอดเวลา\nตรวจสาย/trimpot หรือถอดโมดูลออก";
+        tgSend(m);
+        logEvent("ir_stuck", m);
+        Serial.println("[IR] ค่าค้าง (LOW ต่อเนื่อง) -> ปิดฟังก์ชันปิดเสียงด้วย IR");
+        updateDisplay();
+      }
     }
   } else if (!irPresent) {
     irLowSinceMs = 0;
+    irRecalCount = 0;
     if (irDisabled) {
       irDisabled = false;
       Serial.println("[IR] ค่ากลับมาปกติ -> เปิดฟังก์ชันปิดเสียงด้วย IR อีกครั้ง");

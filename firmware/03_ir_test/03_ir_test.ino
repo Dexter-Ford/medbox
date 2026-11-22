@@ -37,8 +37,9 @@
 #define IR_USE_ANALOG  1    // 1 = analogRead(A0) > threshold = HIGH · 0 = digitalRead(D7)
 #define IR_ANALOG_THRESHOLD 512
 #define PIN_BUZZER     D8   // GPIO15 — beep ตอนตรวจพบ (ไม่ต่อก็ได้)
-// 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ตั้ง 1 ถ้าเสียงดังไม่หยุด)
-#define BUZZER_ACTIVE_LOW 0
+// ★ ยืนยันจากของจริง: โมดูล buzzer ของกล่องนี้ trigger ด้วย LOW (active-LOW)
+//   ถ้าตั้ง 0 จะได้ยิน "เสียงยาวต่อเนื่อง" ตอนสั่งเงียบ (noTone -> ขา LOW = ดัง)
+#define BUZZER_ACTIVE_LOW 1
 #define PIN_LED        D4   // GPIO2  — ติดตอนตรวจพบ (ไม่ต่อก็ได้)
 
 // ให้ตรงกับ firmware/esp8266_medbox/config.h
@@ -83,20 +84,29 @@ void menu() {
 }
 
 void buzzerIdle() {
-#if BUZZER_ACTIVE_LOW
-  noTone(PIN_BUZZER);
+  // ★ ต้อง "ขับระดับ" ให้ชัดทั้ง 2 กรณี — เดิมกรณี active-HIGH เรียกแค่ noTone()
+  //   ถ้าขาลอย/ค้าง HIGH อยู่ โมดูลจะดังยาวตลอดและหาทางดับไม่ได้
+  noTone(PIN_BUZZER);                    // noTone() = digitalWrite(pin, LOW)
   pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_BUZZER, HIGH);      // โมดูล trigger ด้วย LOW -> เงียบ
+#if BUZZER_ACTIVE_LOW
+  digitalWrite(PIN_BUZZER, HIGH);        // โมดูล trigger ด้วย LOW -> HIGH = เงียบ
 #else
-  noTone(PIN_BUZZER);
+  digitalWrite(PIN_BUZZER, LOW);         // active-HIGH -> LOW = เงียบ
 #endif
 }
 
 void beep(uint16_t freq, uint16_t ms) {
   if (!beepOn) return;
+#if BUZZER_ACTIVE_LOW
+  (void)freq;                            // โมดูล active-LOW: เสียงมาจากออสซิลเลเตอร์ในโมดูล
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);         // LOW = ดัง
+  delay(ms);
+#else
   pinMode(PIN_BUZZER, OUTPUT);
   tone(PIN_BUZZER, freq);
   delay(ms);
+#endif
   buzzerIdle();
 }
 

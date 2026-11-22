@@ -28,8 +28,8 @@
 #define IR_USE_ANALOG  1    // 1 = analogRead(A0) · 0 = digitalRead (ใช้กับ D7)
 #define IR_ANALOG_THRESHOLD 512  // analogRead > 512 = HIGH (ว่าง)
 #define PIN_BUZZER     D8   // GPIO15 (ย้ายจาก D7 ให้ IR)
-// 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ตั้ง 1 ถ้าเสียงดังไม่หยุด)
-#define BUZZER_ACTIVE_LOW 0
+// 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ยืนยันจากของจริงแล้ว = 1)
+#define BUZZER_ACTIVE_LOW 1
 #define PIN_LED        D4   // GPIO2
 #define PIN_BTN_TAKEN  D0   // GPIO16 (ต้องมี R pull-up 10k ภายนอก)
 #define PIN_BTN_SNOOZE D3   // GPIO0
@@ -287,18 +287,25 @@ void testIR() {
 }
 
 void buzzerIdle() {
-#if BUZZER_ACTIVE_LOW
-  noTone(PIN_BUZZER);
+  // ★ ขับระดับให้ชัดทั้ง 2 กรณี (เดิม active-HIGH เรียกแค่ noTone() -> ถ้าขาค้าง HIGH จะดังยาว)
+  noTone(PIN_BUZZER);                    // noTone() = digitalWrite(pin, LOW)
   pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_BUZZER, HIGH);      // โมดูล trigger ด้วย LOW -> เงียบ
+#if BUZZER_ACTIVE_LOW
+  digitalWrite(PIN_BUZZER, HIGH);        // โมดูล trigger ด้วย LOW -> HIGH = เงียบ
 #else
-  noTone(PIN_BUZZER);
+  digitalWrite(PIN_BUZZER, LOW);         // active-HIGH -> LOW = เงียบ
 #endif
 }
 
 void beep(uint16_t freq, uint16_t ms) {
+#if BUZZER_ACTIVE_LOW
+  (void)freq;                            // active-LOW: เสียงมาจากออสซิลเลเตอร์ในโมดูล
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);         // LOW = ดัง
+#else
   pinMode(PIN_BUZZER, OUTPUT);
   tone(PIN_BUZZER, freq);
+#endif
   digitalWrite(PIN_LED, HIGH);
   delay(ms);
   buzzerIdle();
