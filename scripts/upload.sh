@@ -28,9 +28,11 @@ case "$SKETCH" in
 esac
 
 if [ ! -w "$PORT" ]; then
-  echo "[WARN] เขียน $PORT ไม่ได้ — ถ้าเป็น FTDI/USB serial ให้เพิ่มผู้ใช้เข้ากลุ่ม uucp:"
-  echo "       sudo usermod -aG uucp \"$USER\"   (แล้ว logout/login ใหม่)"
-  echo "       หรือชั่วคราว: sudo chmod 666 $PORT"
+  echo "[WARN] เขียน $PORT ไม่ได้ — 2 สาเหตุที่พบบ่อย:"
+  echo "       1) ผู้ใช้ยังไม่อยู่ในกลุ่ม uucp:  sudo usermod -aG uucp \"$USER\"   (แล้ว logout/login ใหม่)"
+  echo "          หรือชั่วคราว: sudo chmod 666 $PORT"
+  echo "       2) รันจากใน VS Code ที่เป็น Flatpak (sandbox บล็อก USB) → สั่งจาก terminal เครื่องจริง"
+  echo "          หรือ: flatpak-spawn --host \"$CLI\" upload -p $PORT --fqbn <fqbn> --build-path <path> $ROOT/$DIR"
 fi
 
 echo "===== upload $NAME -> $PORT ($FQBN) ====="

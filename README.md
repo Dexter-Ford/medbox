@@ -286,4 +286,8 @@ node --test backend/test.js
    ต้องใช้ `scripts/install_toolchain.sh` (โคลนจาก GitHub + เติม `library.properties` ให้) หรือคัดลอกโฟลเดอร์ลง `~/Arduino/libraries` เอง
 6. **ต้องเปลี่ยน Telegram bot token ใหม่** — token เดิมเคยอยู่ในไฟล์ plaintext (`config.h`/`Keyapi.txt`) และถูก commit ไว้ในประวัติ git
    ให้ revoke ที่ @BotFather แล้วออก token ใหม่ ใส่ใน `secrets.h` (ไฟล์นั้นไม่เข้า git)
-7. `/dev/ttyUSB0` เป็นของกลุ่ม `uucp` — ผู้ใช้ต้องอยู่ในกลุ่มนี้จึงอัปโหลดได้ (`sudo usermod -aG uucp $USER` แล้ว login ใหม่)
+7. `/dev/ttyUSB0` เขียนไม่ได้จาก 2 ชั้น:
+   - บนเครื่องจริงพอร์ตเป็น `root:uucp` แต่ผู้ใช้ยังไม่อยู่ในกลุ่ม `uucp` → `sudo usermod -aG uucp $USER` แล้ว logout/login ใหม่
+   - ถ้ารัน `arduino-cli` จากใน VS Code ที่เป็น Flatpak จะโดน sandbox บล็อกอุปกรณ์ (`Port monitor error: open failed: Permission denied`)
+     → ให้สั่งแฟลชจาก terminal ของเครื่องจริง หรือผ่าน `flatpak-spawn --host`
+     ตัวอย่าง: `flatpak-spawn --host ~/.local/bin/arduino-cli upload -p /dev/ttyUSB0 --fqbn esp8266:esp8266:nodemcuv2 --build-path build/medbox firmware/esp8266_medbox`
