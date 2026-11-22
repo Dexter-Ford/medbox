@@ -16,11 +16,12 @@
 ├── firmware/
 │   ├── 01_selftest/        ★ ใช้ก่อนอย่างอื่น: ทดสอบฮาร์ดแวร์ + หาขา I2C จริง
 │   ├── 02_calibrate_hx711/ ★ คาลิเบรต load cell (หา LOADCELL_CALIBRATION / PILL_WEIGHT_G)
+│   ├── 03_ir_test/         ★ ทดสอบ/ปรับ IR D7 (หมุน trimpot + สรุปผ่าน/ไม่ผ่าน)
 │   ├── esp8266_medbox/     เฟิร์มแวร์หลัก (flowchart ทั้งหมด) + config.h/secrets.h
 │   └── esp32cam_node/      โหนดกล้อง (แยกบอร์ด) + config.h/secrets.h
 ├── scripts/
 │   ├── install_toolchain.sh  ติดตั้ง arduino-cli + core + ไลบรารี + Node (ไม่ต้อง sudo)
-│   ├── build_all.sh          คอมไพล์ทั้ง 4 สเก็ตช์
+│   ├── build_all.sh          คอมไพล์ทั้ง 5 สเก็ตช์
 │   ├── check_all.sh          ★ ตรวจทั้งโปรเจกต์ในคำสั่งเดียว (คอมไพล์ + เทสต์ + ตัวรู้จำใบหน้า)
 │   ├── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
 │   ├── monitor.sh            เปิด Serial Monitor (สลับไป host ให้เองถ้าอยู่ใน Flatpak)
@@ -70,7 +71,7 @@ Chip : 00688976  Flash: 4096 KB  Free heap: ~50 KB
 | เรื่อง | สถานะ |
 |---|---|
 | HX711 | **ใช้งานได้แล้ว** — ต้องต่อ **DT→D5, SCK→D6** (สลับจากค่าที่เคยเข้าใจ) แก้ใน `config.h` ให้แล้ว |
-| IR sensor | เพิ่มเข้ามาใหม่ (ขา **D7/GPIO13**) ใช้ปิดเสียงเตือนเมื่อมีคนมาหน้ากล่อง — **ยังไม่ได้ต่อ** (ถอดสายออกตอนอัปโหลด) |
+| IR sensor | ขา **D7/GPIO13** — ต่อแล้ว: **VCC→3V3, GND→G, OUT→D7** แต่ยัง **OUT ค้าง LOW** → ต้องแก้ไฟเลี้ยง/trimpot (ดูหัวข้อ "ทดสอบ/ปรับ IR ให้ผ่าน" ด้านล่าง) |
 | Buzzer | ย้ายจาก D7 → **D8/GPIO15** (ยังไม่ได้ต่อกลับ; D8 idle=LOW ตรงกับ boot strap) |
 | RTC | ถ่าน CR2032 **ยังหมด/ไม่ติด** (อ่านได้ 2000-01-01) → NTP จะเขียนเวลาลง RTC อัตโนมัติ (ซิงค์ซ้ำทุก 6 ชม.) |
 | WiFi/Telegram | ใส่ SSID/รหัส และ Bot token/chat id ใน `config.h` แล้ว |
@@ -194,6 +195,63 @@ firmware จริงรอบนี้:
 2. วัดไฟ D7→GND ด้วยมัลติมิเตอร์ (โหมด V) ตอนเปิดเครื่อง ถ้าได้ ~0V ทั้งที่ไม่มีอะไรต่อ = ช็อตลง GND / ขาเสีย
 3. ลองย้าย IR ไปขาอื่นชั่วคราว (เช่น สลับกับ buzzer: `PIN_IR_SENSOR D8` / `PIN_BUZZER D7`) แล้วดูว่าค่าเปลี่ยนไหม
 
+### ทดสอบ/ปรับ IR ให้ผ่าน — `firmware/03_ir_test`
+
+สเก็ตช์นี้พิมพ์ค่าขา D7 ต่อเนื่อง (ทุก 0.5 วิ) + นับจำนวนครั้งที่ตรวจพบ + สรุปว่าผ่านหรือไม่
+ใช้หมุน trimpot ได้แม่นกว่า `01_selftest` ที่ทดสอบแค่ 10 วิ
+
+```sh
+./scripts/upload.sh irtest              # ใน Flatpak: flatpak-spawn --host ./scripts/upload.sh irtest
+./scripts/monitor.sh /dev/ttyUSB0 115200
+```
+
+คำสั่ง (พิมพ์ 1 ตัวอักษร ไม่ต้อง Enter): `p` หยุด/เริ่มพิมพ์ · `r` รีเซ็ตตัวนับ · `b` เปิด/ปิด beep ·
+`i` สลับขั้ว active LOW/HIGH · `s` สรุป · `h` เมนู
+
+หน้าจอเมื่อ **ผ่าน**:
+
+```
+=== MedBox: IR sensor test (D7 / GPIO13) ===
+  ต่อ: VCC->3V3 (หรือ 5V+VIN พร้อม divider 1k/2k)  GND->G  OUT->D7
+  logic: active LOW (ไม่มีคน=HIGH) | debounce 120 ms
+  ค่าตอนบูต OUT=1 -> อ่านว่า "ว่าง" (ปกติ)
+[   1.53s] >>> ตรวจพบ (OUT=0) ครั้งที่ 1
+[   1.61s] <<< ปล่อยแล้ว (OUT=1) — ถอยมือออก
+[   2.74s] >>> ตรวจพบ (OUT=0) ครั้งที่ 2
+---------------- สรุป ----------------
+ เวลาทดสอบ 12.4 วิ | OUT=LOW 2.1 วิ | OUT=HIGH 10.3 วิ
+ ตรวจพบ 2 ครั้ง | ปล่อย 2 ครั้ง | เคยเห็น LOW=1 HIGH=1
+ ผล: ผ่าน [OK] — เซนเซอร์ตอบสนอง ใช้ปิดเสียงเตือนได้
+```
+
+**ถ้าไม่ผ่าน — ไล่ตามอาการ**
+
+| อาการในสเก็ตช์ | สาเหตุ | แก้ |
+|---|---|---|
+| `OUT ค้าง LOW ตลอด` | เลี้ยง 3.3V ไม่พอ (FC-51 ออกแบบมาสำหรับ 5V) | เลี้ยง 5V จาก **VIN** + divider 1k/2k ที่สาย OUT |
+| `ไม่เห็นการเปลี่ยนระดับเลย` | OUT ผิดขา / บังไม่ตรงด้านหน้า / trimpot ไกลเกิน | OUT ต้องเข้า D7 (ไม่ใช่ A0 ของโมดูล), บังตรงแนว LED คู่, หมุน trimpot โดยดู LED บนโมดูล |
+| ค่าตอนบูต = 0 แต่บังแล้วเป็น 1 | โมดูลกลับขั้ว (active HIGH) | กด `i` หรือตั้ง `IR_ACTIVE_LOW false` ใน `config.h` |
+
+**divider ตอนเลี้ยง 5V** (GPIO13 ทนได้ ~3.6V เท่านั้น):
+
+```
+OUT --[1k]--+-- D7 (GPIO13)
+            |
+          [2k]
+            |
+           GND          5V x 2k/(1k+2k) = 3.3V
+```
+
+**เช็กลิสต์ "IR ผ่านแล้ว"** (ครบ 7 ข้อ = ติ๊กงานในหัวข้อสถานะได้)
+
+1. ไม่มีคน: OUT ≈ 3.2V, บูตขึ้น `idle=1`
+2. เอามือบัง 3–5 ซม.: OUT ≈ 0V, ขึ้น `>>> ตรวจพบ`
+3. เอามือออก: กลับเป็น 1 และขึ้น `<<< ปล่อยแล้ว`
+4. กด `s`: ได้ `ผล: ผ่าน [OK]`
+5. `01_selftest` ข้อ [4/7]: `idle=1` + `IR -> LOW` + สรุป `IR : OK`
+6. medbox: สั่ง `ทดสอบ` ใน Telegram → โบกมือ → OLED `IR:person  MUTED` + event `ir_present`
+7. ถอยมือ 5 วิ → เตือนกลับมา (rearm) และบังค้าง 2 นาทีตอนไม่เตือน → ต้องได้ event `ir_stuck`
+
 ### เวลา (หลังเปลี่ยนถ่าน RTC)
 
 - ตอนบูต: ต่อ WiFi → `configTime()` → อ่าน NTP → `rtc.adjust()` เขียนลง DS3231 (เวลาไทย UTC+7)
@@ -252,12 +310,13 @@ cp firmware/esp32cam_node/secrets.h.example   firmware/esp32cam_node/secrets.h
 ### คอมไพล์ / อัปโหลด
 
 ```sh
-./scripts/build_all.sh            # คอมไพล์ทั้ง 4 สเก็ตช์ (esp8266 3 ตัว + esp32-cam)
+./scripts/build_all.sh            # คอมไพล์ทุกสเก็ตช์ (esp8266 4 ตัว + esp32-cam)
 ./scripts/build_all.sh esp8266    # เฉพาะ esp8266
 ./scripts/build_all.sh esp32      # เฉพาะ ESP32-CAM
 
 ./scripts/upload.sh selftest      # 01_selftest
 ./scripts/upload.sh calibrate     # 02_calibrate_hx711
+./scripts/upload.sh irtest        # 03_ir_test (ทดสอบ/ปรับ IR D7)
 ./scripts/upload.sh medbox        # esp8266_medbox
 ./scripts/upload.sh cam           # esp32cam_node (ต้อง jumper GPIO0->GND)
 ```
@@ -423,9 +482,12 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 - [x] IR sensor: ปิดเสียงเตือนเมื่อมีคนมาหน้ากล่อง + กลับมาเตือนเมื่อคนออก + log/Telegram/OLED
 - [x] เวลา: NTP → RTC ตอนบูต + ซิงค์ซ้ำทุก 6 ชม. + ตรวจ RTC ที่ยังไม่ตั้ง (ปี < 2024)
 - [x] สเก็ตช์คาลิเบรต HX711 (`02_calibrate_hx711`) + คอมไพล์ผ่าน
+- [x] สเก็ตช์ `03_ir_test` ปรับ/ทดสอบ IR D7 (พิมพ์สถานะทุก 0.5 วิ, นับครั้งที่ตรวจพบ, สรุปผ่าน/ไม่ผ่าน, คำสั่ง p/r/b/i/s/h)
 - [ ] ยืนยัน HX711 บนบอร์ดจริง แล้วคาลิเบรตด้วยน้ำหนักมาตรฐาน
 - [ ] ต่อ buzzer ที่ **D8** กลับ แล้วทดสอบเสียง + IR ปิดเสียง
-- [ ] ต่อ IR sensor ที่ **D7** (VCC/GND/OUT) แล้วรัน selftest ข้อ [4/7]
+- [ ] IR sensor ที่ **D7** — ต่อสายแล้ว (VCC→3V3, GND→G, OUT→D7) แต่ **OUT ยังค้าง LOW**:
+      ต้องเลี้ยง 5V (+divider 1k/2k) หรือหมุน trimpot แล้วรัน `./scripts/upload.sh irtest` ให้ได้ "ผล: ผ่าน [OK]" ก่อน
+      (จากนั้นรัน `01_selftest` ข้อ [4/7] ซ้ำเพื่อเก็บ log เป็นหลักฐาน)
 - [ ] ต่อปุ่ม 2 ตัว (D0 + R 10k pull-up, D3) แล้วกดทดสอบซ้ำ
 - [ ] ทดสอบ Telegram สองทาง (แจ้งเตือนออก + พิมพ์ "รับยา"/"เวลา" เข้า)
   → **โค้ดเสร็จแล้ว** (`tgPoll()` + คำสั่ง ทดสอบ/สถานะ/ช่วย) เหลือกดทดสอบบนบอร์ดจริง

@@ -1,0 +1,207 @@
+/*
+ * 03_ir_test.ino — ทดสอบ/ปรับ IR sensor ให้ "ผ่าน" (ESP8266 / NodeMCU v2)
+ * ---------------------------------------------------------------------------
+ * ใช้เมื่อ `01_selftest` ข้อ [4/7] ยังไม่ผ่าน (เช่น OUT ค้าง LOW) หรือต้องหมุน
+ * trimpot ให้แม่น — สเก็ตช์นี้จะพิมพ์ค่าขา D7 ต่อเนื่องและสรุปผลให้อ่านง่าย
+ *
+ * การต่อ (3 เส้น):   VCC -> 3V3 | GND -> G | OUT -> D7 (GPIO13)
+ *   ถ้าเลี้ยง 3.3V แล้ว OUT ค้าง LOW ให้เลี้ยง 5V จาก VIN แล้วลดแรงดันที่ OUT:
+ *
+ *        OUT --[1k]--+-- D7 (GPIO13)
+ *                    |
+ *                  [2k]
+ *                    |
+ *                   GND          5V x 2k/(1k+2k) = 3.3V (ปลอดภัยกับ GPIO)
+ *
+ * วิธีใช้: อัปโหลด -> เปิด Serial Monitor 115200
+ *   เอามือบังหน้าเซนเซอร์ 3-5 ซม. แล้วปล่อย สลับกัน 2-3 ครั้ง
+ *   (ต้องบัง "ด้านหน้า" โมดูล ตรงแนว LED คู่ ไม่ใช่ด้านข้าง/ด้านหลัง)
+ *
+ * คำสั่ง (พิมพ์ 1 ตัวอักษร ไม่ต้องกด Enter):
+ *   p = หยุด/เริ่ม พิมพ์บรรทัดสถานะ 0.5 วิ   r = รีเซ็ตตัวนับ
+ *   b = เปิด/ปิด beep                     i = สลับขั้ว active LOW/HIGH
+ *   s = สรุปผล                             h = เมนู
+ *
+ * เกณฑ์ผ่าน: ต้องเห็น OUT เปลี่ยน HIGH -> LOW -> HIGH อย่างน้อย 1 ครั้ง
+ *   (ตอนตรวจพบ OUT=0 และ LED D4 ติด — ถ้ายังไม่ต่อ buzzer/ LED ก็ไม่ถือว่าไม่ผ่าน
+ *    ให้ดู log เป็นหลัก)
+ *
+ * ขา: D7=IR (GPIO13), D8=buzzer (GPIO15, ไม่บังคับ), D4=LED (GPIO2, ไม่บังคับ)
+ */
+#include <Arduino.h>
+
+#define PIN_IR_SENSOR  D7   // GPIO13 — OUT ของโมดูล IR
+#define PIN_BUZZER     D8   // GPIO15 — beep ตอนตรวจพบ (ไม่ต่อก็ได้)
+#define PIN_LED        D4   // GPIO2  — ติดตอนตรวจพบ (ไม่ต่อก็ได้)
+
+// ให้ตรงกับ firmware/esp8266_medbox/config.h
+bool     irActiveLow = true;     // true = ไม่มีคน HIGH / มีคน LOW (โมดูล FC-51)
+uint32_t kConfirmMs  = 120;      // debounce เท่ากับ IR_CONFIRM_MS
+
+bool beepOn  = true;             // ปิดได้ด้วยคำสั่ง b
+bool printOn = true;             // หยุดบรรทัดสถานะได้ด้วยคำสั่ง p
+
+int      raw = -1;               // ค่าที่อ่านได้ล่าสุด
+int      rawLast = -1;           // ค่าก่อนหน้า (ใช้จับการเปลี่ยน)
+uint32_t lastChangeMs = 0;       // เวลาที่ค่าดิบเริ่มเปลี่ยน (ใช้ debounce)
+uint32_t lastPrintMs  = 0;
+uint32_t lastTickMs   = 0;
+uint32_t bootMs       = 0;
+
+bool     present = false;        // สถานะที่ผ่าน debounce = "มีคน"
+bool     everLow  = false;       // เคยเห็น OUT = LOW หรือยัง
+bool     everHigh = false;       // เคยเห็น OUT = HIGH หรือยัง
+uint32_t nDetect = 0;            // จำนวนครั้งที่ตรวจพบ
+uint32_t nRelease = 0;           // จำนวนครั้งที่ปล่อย
+float    lowMs = 0, highMs = 0;  // เวลารวมของแต่ละระดับ
+
+void menu() {
+  Serial.println(F("--- คำสั่ง: p=หยุดพิมพ์ r=รีเซ็ต b=beep i=สลับขั้ว s=สรุป h=เมนู ---"));
+}
+
+void beep(uint16_t freq, uint16_t ms) {
+  if (!beepOn) return;
+  tone(PIN_BUZZER, freq);
+  delay(ms);
+  noTone(PIN_BUZZER);
+}
+
+void printStatus() {
+  float t = (millis() - bootMs) / 1000.0f;
+  float total = lowMs + highMs;
+  if (total <= 0) total = 0.001f;
+  Serial.printf("[%7.2fs] OUT=%d %-4s state=%-5s detect=%lu low=%4.1fs (%2.0f%%)\n",
+                t, raw, raw ? "HIGH" : "LOW",
+                present ? "มีคน" : "ว่าง",
+                (unsigned long)nDetect, lowMs, 100.0f * lowMs / total);
+}
+
+void printSummary() {
+  float t = (millis() - bootMs) / 1000.0f;
+  bool pass = (nDetect >= 1) && everLow && everHigh;
+  Serial.println(F("---------------- สรุป ----------------"));
+  Serial.printf(" เวลาทดสอบ %.1f วิ | OUT=LOW %.1f วิ | OUT=HIGH %.1f วิ\n", t, lowMs, highMs);
+  Serial.printf(" ตรวจพบ %lu ครั้ง | ปล่อย %lu ครั้ง | เคยเห็น LOW=%d HIGH=%d\n",
+                (unsigned long)nDetect, (unsigned long)nRelease, everLow, everHigh);
+  if (pass) {
+    Serial.println(F(" ผล: ผ่าน [OK] — เซนเซอร์ตอบสนอง ใช้ปิดเสียงเตือนได้"));
+    Serial.println(F("      ขั้นต่อไป: แฟลช esp8266_medbox -> สั่ง \"ทดสอบ\" ใน Telegram"));
+  } else if (everLow && !everHigh) {
+    Serial.println(F(" ผล: ไม่ผ่าน [WARN] OUT ค้าง LOW ตลอด"));
+    Serial.println(F("      -> ไฟเลี้ยงไม่พอ (ลองเลี้ยง 5V + divider 1k/2k)"));
+    Serial.println(F("      -> หมุน trimpot / ตรวจสาย OUT ว่าช็อตลง GND"));
+  } else if (everHigh && !everLow) {
+    Serial.println(F(" ผล: ไม่ผ่าน [FAIL] ไม่เห็นการเปลี่ยนระดับเลย"));
+    Serial.println(F("      -> OUT ต่อผิดขา (ต้อง D7) / บังไม่ตรงด้านหน้า / trimpot ไกลเกิน"));
+    Serial.println(F("      -> ถ้าโมดูลกลับขั้ว (ว่าง=LOW) ให้กด i หรือตั้ง IR_ACTIVE_LOW false"));
+  } else {
+    Serial.println(F(" ผล: ยังไม่มีข้อมูลพอ — เอามือบังหน้าเซนเซอร์ 3-5 ซม. แล้วปล่อย 2-3 ครั้ง"));
+  }
+  Serial.println(F("-------------------------------------"));
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case 'p': case 'P':
+        printOn = !printOn;
+        Serial.printf("พิมพ์บรรทัดสถานะ: %s\n", printOn ? "เปิด" : "ปิด");
+        menu();
+        break;
+      case 'r': case 'R':
+        nDetect = nRelease = 0;
+        lowMs = highMs = 0.0f;
+        everLow = everHigh = false;
+        Serial.println("รีเซ็ตตัวนับแล้ว — เริ่มโบกมือใหม่");
+        break;
+      case 'b': case 'B':
+        beepOn = !beepOn;
+        Serial.printf("beep: %s\n", beepOn ? "เปิด" : "ปิด");
+        break;
+      case 'i': case 'I':
+        irActiveLow = !irActiveLow;
+        present = (raw == (irActiveLow ? LOW : HIGH));
+        Serial.printf("สลับขั้ว -> %s\n",
+                      irActiveLow ? "active LOW (ไม่มีคน=HIGH)" : "active HIGH (ไม่มีคน=LOW)");
+        break;
+      case 's': case 'S': printSummary(); break;
+      case 'h': case 'H': case '?': menu(); break;
+      default: break;   // ข้าม \r \n และตัวอักษรอื่น
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(400);
+
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);     // เงียบก่อน (GPIO15 ต้อง LOW ตอนบูตอยู่แล้ว)
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+  pinMode(PIN_IR_SENSOR, INPUT_PULLUP);
+
+  bootMs = millis();
+  raw = rawLast = digitalRead(PIN_IR_SENSOR);
+  lastChangeMs = lastTickMs = lastPrintMs = millis();
+  present = (raw == (irActiveLow ? LOW : HIGH));
+
+  Serial.println();
+  Serial.println(F("=== MedBox: IR sensor test (D7 / GPIO13) ==="));
+  Serial.println(F("  ต่อ: VCC->3V3 (หรือ 5V+VIN พร้อม divider 1k/2k)  GND->G  OUT->D7"));
+  Serial.printf("  logic: %s | debounce %lu ms\n",
+                irActiveLow ? "active LOW (ไม่มีคน=HIGH)" : "active HIGH (ไม่มีคน=LOW)",
+                (unsigned long)kConfirmMs);
+  Serial.printf("  ค่าตอนบูต OUT=%d -> %s\n", raw,
+                present ? "อ่านว่า \"มีคน\"" : "อ่านว่า \"ว่าง\" (ปกติ)");
+  if (present) {
+    Serial.println(F("  !! ถ้าไม่มีอะไรอยู่หน้าเซนเซอร์ = ผิดปกติ ให้ตรวจ:"));
+    Serial.println(F("     ไฟเลี้ยงไม่พอ (3.3V -> ลอง 5V+divider) / trimpot / สาย OUT ช็อต GND"));
+  }
+  Serial.println(F("  >>> เอามือบังหน้าเซนเซอร์ 3-5 ซม. แล้วปล่อย สลับกัน 2-3 ครั้ง"));
+  menu();
+  Serial.println();
+}
+
+void loop() {
+  uint32_t now = millis();
+  raw = digitalRead(PIN_IR_SENSOR);
+
+  // สะสมเวลาตามระดับดิบ (เอาไว้ดู % เวลาที่ตรวจพบ + ตรวจว่าเคยเห็นครบทั้ง 2 ระดับ)
+  float dt = (now - lastTickMs) / 1000.0f;
+  lastTickMs = now;
+  if (raw == LOW) { lowMs += dt; everLow = true; }
+  else            { highMs += dt; everHigh = true; }
+
+  if (raw != rawLast) {
+    rawLast = raw;
+    lastChangeMs = now;            // เริ่มนับ debounce ใหม่
+  } else if (now - lastChangeMs >= kConfirmMs) {
+    bool nowPresent = (raw == (irActiveLow ? LOW : HIGH));
+    if (nowPresent != present) {
+      present = nowPresent;
+      if (present) {
+        nDetect++;
+        digitalWrite(PIN_LED, HIGH);
+        Serial.printf("[%7.2fs] >>> ตรวจพบ (OUT=%d) ครั้งที่ %lu\n",
+                      (now - bootMs) / 1000.0f, raw, (unsigned long)nDetect);
+        beep(1800, 60);
+      } else {
+        nRelease++;
+        digitalWrite(PIN_LED, LOW);
+        Serial.printf("[%7.2fs] <<< ปล่อยแล้ว (OUT=%d) — ถอยมือออก\n",
+                      (now - bootMs) / 1000.0f, raw);
+        beep(1200, 40);
+      }
+    }
+  }
+
+  if (printOn && now - lastPrintMs >= 500) {
+    lastPrintMs = now;
+    printStatus();
+  }
+
+  handleSerial();
+  delay(20);
+}

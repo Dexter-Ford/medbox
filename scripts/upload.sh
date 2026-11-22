@@ -4,6 +4,7 @@
 # ใช้:
 #   ./scripts/upload.sh selftest     [port]   # 01_selftest  (ESP8266)
 #   ./scripts/upload.sh calibrate    [port]   # 02_calibrate_hx711 (ESP8266)
+#   ./scripts/upload.sh irtest       [port]   # 03_ir_test (ESP8266) — ทดสอบ/ปรับ IR D7
 #   ./scripts/upload.sh medbox       [port]   # esp8266_medbox (ESP8266)
 #   ./scripts/upload.sh cam          [port]   # esp32cam_node  (ESP32-CAM ผ่าน FTDI)
 #
@@ -17,11 +18,12 @@ FQBN_ESP8266=${FQBN_ESP8266:-esp8266:esp8266:nodemcuv2}
 FQBN_ESP32CAM=${FQBN_ESP32CAM:-esp32:esp32:esp32cam}
 OUT=${BUILD_DIR:-$ROOT/build}
 
-SKETCH=${1:?ใช้: ./scripts/upload.sh <selftest|calibrate|medbox|cam> [port]}
+SKETCH=${1:?ใช้: ./scripts/upload.sh <selftest|calibrate|irtest|medbox|cam> [port]}
 
 case "$SKETCH" in
   selftest)  DIR=firmware/01_selftest;         FQBN=$FQBN_ESP8266;  NAME=01_selftest ;;
   calibrate) DIR=firmware/02_calibrate_hx711;  FQBN=$FQBN_ESP8266;  NAME=02_calibrate ;;
+  irtest)    DIR=firmware/03_ir_test;         FQBN=$FQBN_ESP8266;  NAME=03_ir_test ;;
   medbox)    DIR=firmware/esp8266_medbox;      FQBN=$FQBN_ESP8266;  NAME=medbox ;;
   cam)       DIR=firmware/esp32cam_node;       FQBN=$FQBN_ESP32CAM; NAME=esp32cam_node ;;
   *) echo "[ERR] ไม่รู้จักสเก็ตช์ '$SKETCH'"; exit 1 ;;
