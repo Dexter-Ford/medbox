@@ -105,8 +105,9 @@ void printStatus() {
   float total = lowMs + highMs;
   if (total <= 0) total = 0.001f;
 #if IR_USE_ANALOG
-  char col[16];
-  snprintf(col, sizeof(col), "A0=%4d ", rawAnalog);
+  char col[40];
+  snprintf(col, sizeof(col), "A0=%4d mn=%4d mx=%4d ", rawAnalog,
+           a0Min == 4095 ? rawAnalog : a0Min, a0Max == 0 ? rawAnalog : a0Max);
 #else
   const char *col = "";
 #endif
