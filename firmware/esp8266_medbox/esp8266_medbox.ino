@@ -94,6 +94,9 @@ void buzzer(bool on) {
   //   ซึ่งกับโมดูล active-LOW คือ "สั่งให้ดัง"  -> นี่คือสาเหตุ "บังแล้ว buzzer ไม่ดับ/ดังยาว"
   pinMode(PIN_BUZZER, OUTPUT);
   digitalWrite(PIN_BUZZER, on ? LOW : HIGH);
+#if BUZZER_DEBUG_LOG
+  Serial.printf("[BUZZ] %s -> D8=%s\n", on ? "ON" : "OFF", on ? "LOW" : "HIGH");
+#endif
 #else
   if (on) {
     pinMode(PIN_BUZZER, OUTPUT);
@@ -104,6 +107,9 @@ void buzzer(bool on) {
     pinMode(PIN_BUZZER, OUTPUT);
     digitalWrite(PIN_BUZZER, LOW);
   }
+#if BUZZER_DEBUG_LOG
+  Serial.printf("[BUZZ] %s -> D8=%s\n", on ? "ON" : "OFF", on ? "tone" : "LOW");
+#endif
 #endif
 }
 
