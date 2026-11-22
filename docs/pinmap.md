@@ -14,7 +14,7 @@
 | IR sensor OUT | **A0** (เดิม D7) | ADC | โมดูล IR: **ไม่มีคน = HIGH, มีคน = LOW** · **ย้ายจาก D7/GPIO13 มา A0** เพราะ D7 อ่าน LOW ค้าง (สงสัยขา/สาย) และ A0 ไม่ใช่ขา strapping → บูต/แฟลชได้เสมอแม้สายค้าง LOW · ตั้ง `IR_USE_ANALOG 1` + `IR_ANALOG_THRESHOLD 512` (ค่า `A0=0` = ไม่มีสัญญาณเข้าขา, `A0≈1023` = OUT ขับ HIGH) · ต่อ: VCC→3V3 (หรือ 5V), GND→G, OUT→A0 (**A0 ไม่มี pull-up ภายใน**, ห้ามเกิน 3.3V เข้าขา A0) · กลับไป D7: `PIN_IR_SENSOR D7` + `IR_USE_ANALOG 0` · ทดสอบด้วย `./scripts/upload.sh irtest` · **สถานะ: ยังไม่ผ่าน (รอทดสอบที่ A0)** |
 | Buzzer + | D8 | GPIO15 | ย้ายมาจาก D7 ให้ IR — GPIO15 ต้อง LOW ตอน boot ซึ่งตรงกับ buzzer ที่ยังไม่ทำงาน (ผ่าน TR ถ้ากินกระแส > 20mA) |
 | LED + | D4 | GPIO2 | R 220–330Ω ลง GND (มี LED บนบอร์ดขนานอยู่แล้ว) |
-| ปุ่ม "รับยา" | D0 | GPIO16 | **ต้องมี R pull-up 10k ภายนอก** (GPIO16 ไม่มี pull-up ภายใน) |
+| ปุ่ม "รับยา" | D0 | GPIO16 | **ต้องมี R pull-up 10k ภายนอก** (GPIO16 ไม่มี pull-up ภายใน) · ทางลัด: ย้ายไป **D7 (GPIO13 ว่างแล้ว)** = ต่อ `D7 ── ปุ่ม ── GND` ไม่ต้องใช้ R แล้วแก้ `config.h` เป็น `PIN_BTN_TAKEN D7` |
 | ปุ่ม "Snooze" | D3 | GPIO0 | INPUT_PULLUP ภายในได้; ห้ามกดค้างตอนเปิดเครื่อง (จะเข้าโหมดแฟลช) |
 | แบตเตอรี่ (ถ้าใช้) | A0 | ADC | ต้องมี divider 100k/100k; ปิดไว้โดย default |
 
