@@ -38,6 +38,7 @@ case "$TARGET" in
     build_one 01_selftest       firmware/01_selftest          "$FQBN_ESP8266"
     build_one 02_calibrate      firmware/02_calibrate_hx711   "$FQBN_ESP8266"
     build_one 03_ir_test        firmware/03_ir_test           "$FQBN_ESP8266"
+    build_one 04_buzzer_test    firmware/04_buzzer_test       "$FQBN_ESP8266"
     build_one medbox            firmware/esp8266_medbox       "$FQBN_ESP8266"
     ;;
 esac

@@ -32,6 +32,8 @@
 
 #define PIN_IR_SENSOR  D7   // GPIO13 — OUT ของโมดูล IR
 #define PIN_BUZZER     D8   // GPIO15 — beep ตอนตรวจพบ (ไม่ต่อก็ได้)
+// 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ตั้ง 1 ถ้าเสียงดังไม่หยุด)
+#define BUZZER_ACTIVE_LOW 0
 #define PIN_LED        D4   // GPIO2  — ติดตอนตรวจพบ (ไม่ต่อก็ได้)
 
 // ให้ตรงกับ firmware/esp8266_medbox/config.h
@@ -59,11 +61,22 @@ void menu() {
   Serial.println(F("--- คำสั่ง: p=หยุดพิมพ์ r=รีเซ็ต b=beep i=สลับขั้ว s=สรุป h=เมนู ---"));
 }
 
+void buzzerIdle() {
+#if BUZZER_ACTIVE_LOW
+  noTone(PIN_BUZZER);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, HIGH);      // โมดูล trigger ด้วย LOW -> เงียบ
+#else
+  noTone(PIN_BUZZER);
+#endif
+}
+
 void beep(uint16_t freq, uint16_t ms) {
   if (!beepOn) return;
+  pinMode(PIN_BUZZER, OUTPUT);
   tone(PIN_BUZZER, freq);
   delay(ms);
-  noTone(PIN_BUZZER);
+  buzzerIdle();
 }
 
 void printStatus() {
@@ -136,8 +149,7 @@ void setup() {
   Serial.begin(115200);
   delay(400);
 
-  pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_BUZZER, LOW);     // เงียบก่อน (GPIO15 ต้อง LOW ตอนบูตอยู่แล้ว)
+  buzzerIdle();                      // เงียบก่อน (ถ้า BUZZER_ACTIVE_LOW=1 จะขับ HIGH)
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, LOW);
   pinMode(PIN_IR_SENSOR, INPUT_PULLUP);

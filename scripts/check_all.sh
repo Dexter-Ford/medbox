@@ -2,7 +2,7 @@
 # check_all.sh — ตรวจสุขภาพทั้งโปรเจกต์ในคำสั่งเดียว (ใช้ก่อนส่งงาน/ก่อนเดโม)
 #
 # ใช้:
-#   ./scripts/check_all.sh           # ครบ: ตัวรู้จำใบหน้า + เทสต์ backend + คอมไพล์ 5 สเก็ตช์
+#   ./scripts/check_all.sh           # ครบ: ตัวรู้จำใบหน้า + เทสต์ backend + คอมไพล์ 6 สเก็ตช์
 #   ./scripts/check_all.sh --quick   # เร็ว: ข้ามการคอมไพล์ (ตอนไม่มีบอร์ด/toolchain)
 #
 # จบแล้วสรุป PASS/FAIL และคืน exit code 1 ถ้ามีส่วนใดพัง
@@ -54,7 +54,7 @@ if [ "$QUICK" = "1" ]; then
   echo "  [SKIP] --quick"
 elif [ -x "$HOME/.local/bin/arduino-cli" ] || command -v arduino-cli >/dev/null 2>&1; then
   if "$ROOT/scripts/build_all.sh" >/tmp/medbox_build_all.log 2>&1; then
-    pass "build_all.sh (5 สเก็ตช์)"
+    pass "build_all.sh (6 สเก็ตช์)"
   else
     fail "build_all.sh (ดู /tmp/medbox_build_all.log)"
   fi

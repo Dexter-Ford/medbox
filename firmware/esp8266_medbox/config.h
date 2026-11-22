@@ -130,6 +130,11 @@ struct Btn {
 #define MAX_FACE_TRIES       3
 #define DAILY_SUMMARY_HOUR   21
 #define BUZZER_FREQ_HZ       2300
+// ขั้วของบัซเซอร์ที่ D8:
+//   0 = ดังเมื่อขา HIGH (ปกติ / บัซเซอร์ 2 ขา / โมดูล active-HIGH)
+//   1 = โมดูล trigger ด้วย LOW (I-O = LOW แล้วดัง) -> ตอนเงียบจะขับ D8 เป็น HIGH
+// ถ้าเจอ "เสียงดังไม่หยุด" ให้ตั้งเป็น 1 (หรือหาให้ชัดด้วย firmware/04_buzzer_test ก่อน)
+#define BUZZER_ACTIVE_LOW    0
 #define LED_BLINK_MS         400
 
 // ===================== ตัวเลือกขั้นสูง =====================

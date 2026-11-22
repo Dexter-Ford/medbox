@@ -26,6 +26,8 @@
 #define PIN_HX711_SCK  D6   // GPIO12
 #define PIN_IR_SENSOR  D7   // GPIO13 (โมดูล IR: ไม่มีคน=HIGH, มีคน=LOW)
 #define PIN_BUZZER     D8   // GPIO15 (ย้ายจาก D7 ให้ IR)
+// 0 = ดังเมื่อ HIGH (ปกติ) · 1 = โมดูล trigger ด้วย LOW (ตั้ง 1 ถ้าเสียงดังไม่หยุด)
+#define BUZZER_ACTIVE_LOW 0
 #define PIN_LED        D4   // GPIO2
 #define PIN_BTN_TAKEN  D0   // GPIO16 (ต้องมี R pull-up 10k ภายนอก)
 #define PIN_BTN_SNOOZE D3   // GPIO0
@@ -266,11 +268,22 @@ void testIR() {
   }
 }
 
+void buzzerIdle() {
+#if BUZZER_ACTIVE_LOW
+  noTone(PIN_BUZZER);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, HIGH);      // โมดูล trigger ด้วย LOW -> เงียบ
+#else
+  noTone(PIN_BUZZER);
+#endif
+}
+
 void beep(uint16_t freq, uint16_t ms) {
+  pinMode(PIN_BUZZER, OUTPUT);
   tone(PIN_BUZZER, freq);
   digitalWrite(PIN_LED, HIGH);
   delay(ms);
-  noTone(PIN_BUZZER);
+  buzzerIdle();
   digitalWrite(PIN_LED, LOW);
   delay(120);
 }
@@ -309,7 +322,7 @@ void testAudioVisualButtons() {
     }
     delay(15);
   }
-  noTone(PIN_BUZZER);
+  buzzerIdle();
   digitalWrite(PIN_LED, LOW);
   Serial.printf("  ปุ่มรับยา: %s | ปุ่ม Snooze: %s\n",
                 seen1 ? "ตรวจพบ [OK]" : "ไม่พบ [--]",

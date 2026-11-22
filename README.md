@@ -17,11 +17,12 @@
 │   ├── 01_selftest/        ★ ใช้ก่อนอย่างอื่น: ทดสอบฮาร์ดแวร์ + หาขา I2C จริง
 │   ├── 02_calibrate_hx711/ ★ คาลิเบรต load cell (หา LOADCELL_CALIBRATION / PILL_WEIGHT_G)
 │   ├── 03_ir_test/         ★ ทดสอบ/ปรับ IR D7 (หมุน trimpot + สรุปผ่าน/ไม่ผ่าน)
+│   ├── 04_buzzer_test/     ★ หา "ขั้ว" บัซเซอร์ D8 + สั่งเงียบได้ทันที (บูตมาเงียบ)
 │   ├── esp8266_medbox/     เฟิร์มแวร์หลัก (flowchart ทั้งหมด) + config.h/secrets.h
 │   └── esp32cam_node/      โหนดกล้อง (แยกบอร์ด) + config.h/secrets.h
 ├── scripts/
 │   ├── install_toolchain.sh  ติดตั้ง arduino-cli + core + ไลบรารี + Node (ไม่ต้อง sudo)
-│   ├── build_all.sh          คอมไพล์ทั้ง 5 สเก็ตช์
+│   ├── build_all.sh          คอมไพล์ทั้ง 6 สเก็ตช์
 │   ├── check_all.sh          ★ ตรวจทั้งโปรเจกต์ในคำสั่งเดียว (คอมไพล์ + เทสต์ + ตัวรู้จำใบหน้า)
 │   ├── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
 │   ├── monitor.sh            เปิด Serial Monitor (สลับไป host ให้เองถ้าอยู่ใน Flatpak)
@@ -305,6 +306,8 @@ OUT --[1k]--+-- D7 (GPIO13)
 ### Buzzer (D8): ต่ออะไรกับอะไร
 
 firmware ใช้ `tone(D8, 2300 Hz)` / `noTone(D8)` → ใช้ได้ทั้งบัซเซอร์ active และ passive
+ถ้าโมดูลเป็นแบบ **trigger ด้วย LOW** ให้ตั้ง `#define BUZZER_ACTIVE_LOW 1` ใน `config.h`
+(ตอนเงียบ firmware จะขับ D8 เป็น HIGH แทนปล่อย LOW)
 
 | ชนิด | ต่อสาย |
 |---|---|
@@ -320,6 +323,42 @@ firmware ใช้ `tone(D8, 2300 Hz)` / `noTone(D8)` → ใช้ได้ท�
 - **passive buzzer ต้องได้ความถี่** — firmware ส่ง 2300 Hz ให้แล้ว (`BUZZER_FREQ_HZ`); ถ้าเสียงเบาให้ลอง 2700 / 4000 Hz
 - ก่อนต่อ I-O เข้า D8 ให้วัด I-O เทียบ GND: ได้ ~5V = มี pull-up 5V → เลี้ยงโมดูลที่ 3V3 หรือใช้ level shifter
 - ทดสอบ: `01_selftest` ข้อ [5/7] beep 3 ครั้ง (2000 Hz × 180 ms) + LED D4 ติด
+
+### 🔊 เสียงดังไม่หยุด — หยุดก่อน แล้วค่อยแก้ (2 นาที)
+
+**ขั้น 1 — เงียบเดี๋ยวนี้ (5 วินาที, ไม่ต้องแฟลช)**
+ถอดสาย **I-O ของโมดูลบัซเซอร์ออกจาก D8** (เหลือ VCC/GND ไว้) — หรือถอด **VCC** ของโมดูล
+บอร์ดยังรันปกติ แค่ไม่มีเสียง · ถ้าถอด I-O แล้ว**ยังดัง** = สาย I-O ไม่ได้อยู่ที่ D8 → ไล่สายที่เหลือทีละเส้น
+
+> ⚠️ ถ้าอัปโหลดไม่ขึ้น (`Connecting........_____` แล้ว `Failed to connect`) ให้ถอด I-O ออกจาก D8 **ก่อน**
+> เพราะ D8 = GPIO15 ต้องเป็น **LOW ตอนบูต** — ถ้าโมดูลดึงขานี้ขึ้น HIGH (หรือมี pull-up 5V ในตัว) บอร์ดจะเข้ายัง bootloader ไม่ได้
+> (`/dev/ttyUSB0` ว่าง ไม่มีโปรแกรมอื่นถือพอร์ต แต่อัปโหลดไม่ผ่าน = อาการนี้เกือบ 100%)
+
+**ขั้น 2 — หา "ขั้ว" ของโมดูลด้วยสเก็ตช์ `04_buzzer_test`** (บูตมาแล้วเงียบก่อนเสมอ)
+
+```sh
+flatpak-spawn --host ./scripts/upload.sh buzzertest        # ใน Flatpak; ปกติ: ./scripts/upload.sh buzzertest
+python3 scripts/serial_reset_cap.py /dev/ttyUSB0 115200 12 /tmp/buzz.log   # ดู log
+```
+
+| เห็นอะไร | แปลว่า | แก้อะไร |
+|---|---|---|
+| เสียง**หยุดทันที**ที่แฟลชเสร็จ (บูตมา D8=HIGH) | โมดูล trigger ด้วย **LOW** | `config.h` → `#define BUZZER_ACTIVE_LOW 1` → `./scripts/upload.sh medbox` |
+| ยังดังค้างตอนบูต | โมดูล trigger ด้วย **HIGH** | พิมพ์ `1` ใน Serial → ถ้าเงียบ แปลว่าค่า 0 ถูกแล้ว = ปัญหาอยู่ที่ขั้น 3 |
+| เงียบทั้ง `0` และ `1` | ไม่มีไฟ/ไม่ครบวงจร | VCC ต้องมาจาก **VIN (5V)** ไม่ใช่ 3V3 · I-O ต้องถึง D8 · GND ต้องร่วม |
+| ดังทั้ง `0` และ `1` | I-O ช็อตลง GND/VCC หรือโมดูลเสีย | ถอด I-O ออกจาก D8 แล้วลองใหม่/เปลี่ยนโมดูล |
+
+คำสั่งในสเก็ตช์: `0`=D8 HIGH · `1`=D8 LOW · `t`=tone 2300 Hz · `a`=สลับ HIGH/LOW ทุก 2 วิ (ฟังว่าตอนไหนเงียบ) ·
+`f`=เปลี่ยนความถี่ 2300/2700/4000 · `s`=สถานะ · `h`=เมนู
+
+**ขั้น 3 — ถ้ายังดังค้างแม้ไม่มีมื้อเตือน** ให้แยกว่าเป็น "เสียงตามระบบ" หรือ "ฮาร์ดแวร์":
+- Serial/Telegram ขึ้นสถานะ `REMIND` / `WAIT_RESPONSE` = **ดังถูกต้องตามเวลาเตือน** → ปิดด้วยตาราง "หยุดเสียงเตือน" ด้านล่าง
+- firmware เรียก `buzzer(false)` แล้วแต่ยังดัง = ขาที่ต่อไม่ใช่ D8 จริง หรือมีไฟค้างจากโมดูลเอง (ใช้ `BUZZER_ACTIVE_LOW`)
+
+**สิ่งที่แก้ในโค้ดแล้ว (22 พ.ย. 2026)**
+- `config.h`: `BUZZER_ACTIVE_LOW` (0 = ดังเมื่อ HIGH, 1 = โมดูล LOW-trigger) — `buzzer(false)` ขับ D8 ตามขั้วที่ตั้ง
+- `01_selftest` + `03_ir_test`: มีสวิตช์เดียวกันผ่าน `buzzerIdle()` (ถ้าดังไม่หยุด ให้ตั้ง `1` ในสเก็ตช์นั้นด้วย)
+- สเก็ตช์ใหม่ `firmware/04_buzzer_test`: บูตมาเงียบ + หาขั้วได้ใน 1 นาที (ไม่ต้องเดา)
 
 ### หยุดเสียงเตือน (ตอนกำลังดัง) — ทำอะไรได้บ้าง
 
@@ -398,13 +437,14 @@ cp firmware/esp32cam_node/secrets.h.example   firmware/esp32cam_node/secrets.h
 ### คอมไพล์ / อัปโหลด
 
 ```sh
-./scripts/build_all.sh            # คอมไพล์ทุกสเก็ตช์ (esp8266 4 ตัว + esp32-cam)
+./scripts/build_all.sh            # คอมไพล์ทุกสเก็ตช์ (esp8266 5 ตัว + esp32-cam)
 ./scripts/build_all.sh esp8266    # เฉพาะ esp8266
 ./scripts/build_all.sh esp32      # เฉพาะ ESP32-CAM
 
 ./scripts/upload.sh selftest      # 01_selftest
 ./scripts/upload.sh calibrate     # 02_calibrate_hx711
 ./scripts/upload.sh irtest        # 03_ir_test (ทดสอบ/ปรับ IR D7)
+./scripts/upload.sh buzzertest    # 04_buzzer_test (หาขั้ว D8 / สั่งเงียบ)
 ./scripts/upload.sh medbox        # esp8266_medbox
 ./scripts/upload.sh cam           # esp32cam_node (ต้อง jumper GPIO0->GND)
 ```
@@ -573,6 +613,8 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 - [x] สเก็ตช์ `03_ir_test` ปรับ/ทดสอบ IR D7 (พิมพ์สถานะทุก 0.5 วิ, นับครั้งที่ตรวจพบ, สรุปผ่าน/ไม่ผ่าน, คำสั่ง p/r/b/i/s/h)
 - [ ] ยืนยัน HX711 บนบอร์ดจริง แล้วคาลิเบรตด้วยน้ำหนักมาตรฐาน
 - [x] Buzzer ที่ **D8** — ต่อแล้ว (โมดูล passive 5V: VCC→VIN, GND→G, I-O→D8) และ **ได้ยินเสียงยืนยัน 22 พ.ย. 2026**
+- [x] สเก็ตช์ `04_buzzer_test` (บูตมาเงียบ + หาขั้ว HIGH/LOW ทีละคำสั่ง) + `BUZZER_ACTIVE_LOW` ใน `config.h`/selftest/irtest
+- [ ] ยืนยัน "ขั้ว" ของโมดูลบัซเซอร์ด้วย `./scripts/upload.sh buzzertest` แล้วตั้ง `BUZZER_ACTIVE_LOW` ให้ตรง (ถ้าเสียงดังไม่หยุด)
 - [ ] IR sensor ที่ **D7** — ต่อสายแล้ว (VCC→3V3, GND→G, OUT→D7) แต่ **OUT ยังค้าง LOW**:
       ต้องเลี้ยง 5V (+divider 1k/2k) หรือหมุน trimpot แล้วรัน `./scripts/upload.sh irtest` ให้ได้ "ผล: ผ่าน [OK]" ก่อน
       (ไล่ตามหัวข้อ "IR ค้าง LOW — แก้ตามลำดับ" ด้านบน; จากนั้นรัน `01_selftest` ข้อ [4/7] ซ้ำเพื่อเก็บ log เป็นหลักฐาน)

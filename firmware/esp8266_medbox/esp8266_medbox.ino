@@ -77,9 +77,23 @@ DateTime nowTime() {
 uint16_t minutesOfDay(const DateTime &d) { return d.hour() * 60 + d.minute(); }
 int32_t  dayKeyOf(const DateTime &d) { return (int32_t)d.year() * 10000 + d.month() * 100 + d.day(); }
 
+// BUZZER_ACTIVE_LOW = 0 : ดังเมื่อขา HIGH (ใช้ tone())
+// BUZZER_ACTIVE_LOW = 1 : โมดูล trigger ด้วย LOW -> ตอนเงียบต้องขับ D8 เป็น HIGH
+//                          (tone() ยังใช้ได้ เพราะขาจะสลับ HIGH/LOW = โมดูลดังเป็นจังหวะ)
 void buzzer(bool on) {
+#if BUZZER_ACTIVE_LOW
+  if (on) {
+    pinMode(PIN_BUZZER, OUTPUT);
+    tone(PIN_BUZZER, BUZZER_FREQ_HZ);
+  } else {
+    noTone(PIN_BUZZER);
+    pinMode(PIN_BUZZER, OUTPUT);
+    digitalWrite(PIN_BUZZER, HIGH);      // LOW-trigger = เงียบ
+  }
+#else
   if (on) tone(PIN_BUZZER, BUZZER_FREQ_HZ);
   else    noTone(PIN_BUZZER);
+#endif
 }
 
 // ---------------------------------------------------------------- ปุ่มกด
@@ -917,7 +931,7 @@ void setup() {
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, LOW);
   pinMode(PIN_BUZZER, OUTPUT);
-  noTone(PIN_BUZZER);
+  buzzer(false);          // เคารพ BUZZER_ACTIVE_LOW (LOW-trigger ต้องขับ HIGH)
   btnBegin(btnTaken);
   btnBegin(btnSnooze);
   irBegin();
