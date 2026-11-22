@@ -1,0 +1,884 @@
+/*
+ * esp8266_medbox.ino — กล่องยาแจ้งเตือน (เฟิร์มแวร์หลัก)
+ * ------------------------------------------------------
+ * ทำงานตาม flowchart.txt:
+ *   WiFi + NTP/RTC -> โหมดประหยัดพลังงาน 30 วิ -> ถึงเวลายา?
+ *     -> Buzzer + LED + Telegram/LINE -> รอการตอบสนอง
+ *        |- กด Snooze  -> เลื่อน 15 นาที -> ปิดเสียงชั่วคราว
+ *        |- กดรับยา    -> สแกนหน้ายืนยัน -> ผ่าน: บันทึก + หักยา -1
+ *        |                              -> ไม่ผ่าน 3 ครั้ง: แจ้งผู้ดูแล กลับไปรอ
+ *        '- ไม่ตอบ 15 นาที -> ลืมกิน -> บันทึก + แจ้งผู้ดูแล + ปิดเสียง + หักยา -1
+ *   พร้อม: แจ้งยาใกล้หมด / แบตต่ำ / สรุปรายวัน 21:00
+ */
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <Adafruit_SSD1306.h>
+#include <HX711.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include "config.h"
+
+// ---------------------------------------------------------------- อุปกรณ์
+RTC_DS3231 rtc;
+bool rtcOk = false;
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+bool oledOk = false;
+
+HX711 scale;
+bool scaleOk = false;
+
+enum MedState : uint8_t { ST_IDLE, ST_REMIND, ST_WAIT_RESPONSE, ST_VERIFY_FACE };
+MedState state = ST_IDLE;
+
+// ---------------------------------------------------------------- สถานะยา
+bool     doseDone[DOSE_COUNT];
+bool     doseMissed[DOSE_COUNT];
+int8_t   activeSlot = -1;
+int8_t   snoozeSlot = -1;
+uint32_t snoozeUntilSec = 0;
+uint32_t remindStartedMs = 0;
+uint32_t lastRemindMs = 0;
+uint32_t lastFaceTryMs = 0;
+uint8_t  faceTries = 0;
+
+uint16_t pillsRemaining = PILLS_INITIAL;
+uint8_t  takenToday = 0, missedToday = 0, snoozeToday = 0;
+int32_t  todayKey = -1;
+bool     summarySent = false;
+bool     lowStockWarned = false;
+bool     batteryWarned = false;
+
+bool     wifiOk = false;
+uint32_t lastOledMs = 0, lastTgPollMs = 0, lastCheckMs = 0;
+long     tgLastUpdate = 0;
+
+// ---------------------------------------------------------------- util
+String two(int v) { return (v < 10) ? ("0" + String(v)) : String(v); }
+
+bool rtcTimeValid(const DateTime &d) { return d.year() >= RTC_MIN_YEAR; }
+
+DateTime nowTime() {
+  if (rtcOk) {
+    DateTime r = rtc.now();
+    if (rtcTimeValid(r)) return r;      // RTC เพิ่งเปลี่ยนถ่าน/ยังไม่ตั้ง -> ใช้ NTP แทน
+  }
+  time_t t = time(nullptr);
+  return DateTime((uint32_t)(t + TZ_OFFSET_SEC));
+}
+
+uint16_t minutesOfDay(const DateTime &d) { return d.hour() * 60 + d.minute(); }
+int32_t  dayKeyOf(const DateTime &d) { return (int32_t)d.year() * 10000 + d.month() * 100 + d.day(); }
+
+void buzzer(bool on) {
+  if (on) tone(PIN_BUZZER, BUZZER_FREQ_HZ);
+  else    noTone(PIN_BUZZER);
+}
+
+// ---------------------------------------------------------------- ปุ่มกด
+Btn btnTaken  = { PIN_BTN_TAKEN,  HIGH, 0 };
+Btn btnSnooze = { PIN_BTN_SNOOZE, HIGH, 0 };
+
+void btnBegin(Btn &b) {
+  pinMode(b.pin, INPUT_PULLUP);
+  b.last = digitalRead(b.pin);
+  b.t = millis();
+}
+
+bool btnEdge(Btn &b) {
+  int v = digitalRead(b.pin);
+  if (v == b.last) return false;
+  if (millis() - b.t < 30) return false;   // debounce
+  b.t = millis();
+  bool pressed = (v == LOW);
+  b.last = v;
+  return pressed;
+}
+
+// ---------------------------------------------------------------- IR sensor
+// ใช้ยืนยันว่า "มีคนมาหน้ากล่อง" แล้วปิดเสียงเตือน (ตามตัวอย่าง IR_Sensor_example1)
+bool     irPresent   = false;   // สถานะที่ผ่าน debounce แล้ว
+bool     irSilenced  = false;   // ปิดเสียงเตือนเพราะตรวจพบคนแล้ว
+bool     irDisabled  = false;   // เซนเซอร์ค้าง LOW ผิดปกติ -> ปิดฟังก์ชันปิดเสียง (กันเสียงเงียบตลอด)
+uint32_t irLowSinceMs = 0;      // เวลาที่เริ่มอ่าน LOW ต่อเนื่อง (ใช้ตรวจจับค้าง)
+uint32_t irRearmMs   = 0;       // เวลาที่คนเดินออก (ไว้หน่วงก่อนกลับมาเตือน)
+uint32_t lastIrLogMs = 0;
+
+void irBegin() {
+#if IR_ENABLED
+  pinMode(PIN_IR_SENSOR, INPUT_PULLUP);   // pull-up ภายในกันขาลอย: ถ้าไม่ได้ต่อโมดูล IR จะอ่าน HIGH = ไม่มีคน
+  int v = digitalRead(PIN_IR_SENSOR);
+  irPresent = (v == (IR_ACTIVE_LOW ? LOW : HIGH));
+  Serial.printf("[IR] เริ่มทำงาน ขา %d (idle=%d, %s)\n", PIN_IR_SENSOR, v,
+                IR_ACTIVE_LOW ? "active LOW" : "active HIGH");
+  if (irPresent) {
+    Serial.println(F("[IR] !! อ่านค่า \"มีคน\" ตั้งแต่เปิดเครื่อง - ถ้าไม่ควรมีคน ให้ตรวจสาย OUT/GND/trimpot"));
+    Serial.printf("[IR] ถ้าค่าค้างเกิน %lu วิ ระบบจะปิดการใช้ IR อัตโนมัติ (กันเสียงเตือนถูกปิดตลอด)\n",
+                  (unsigned long)(IR_STUCK_MS / 1000UL));
+  }
+#else
+  Serial.println("[IR] ปิดใช้งาน (IR_ENABLED false)");
+#endif
+}
+
+// คืนค่า true เมื่อยืนยันว่ามีคนอยู่หน้ากล่อง (มี debounce ในตัว)
+bool irPoll() {
+#if IR_ENABLED
+  static int      lastRaw = -1;
+  static uint32_t lastChange = 0;
+  int v = digitalRead(PIN_IR_SENSOR);
+  if (v != lastRaw) { lastRaw = v; lastChange = millis(); return irPresent; }
+  if (millis() - lastChange < IR_CONFIRM_MS) return irPresent;
+  bool now = (v == (IR_ACTIVE_LOW ? LOW : HIGH));
+  if (now != irPresent) {
+    irPresent = now;
+    Serial.printf("[IR] %s\n", now ? "ตรวจพบคน" : "ไม่พบคนแล้ว");
+  }
+#else
+  irPresent = false;
+#endif
+  return irPresent;
+}
+
+void irSilenceAlarm() {
+  if (irSilenced) return;
+  if (irDisabled) return;          // เซนเซอร์ค้างอยู่ -> ไม่ใช้ปิดเสียง
+  irSilenced = true;
+  irRearmMs = 0;
+  buzzer(false);
+  digitalWrite(PIN_LED, LOW);
+
+  DateTime n = nowTime();
+  String msg = "👤 ตรวจพบผู้ใช้อยู่หน้ากล่อง -> ปิดเสียงเตือนชั่วคราว";
+  if (activeSlot >= 0) msg += String("\nมื้อยา: ") + DOSE_SCHEDULE[activeSlot].label;
+  msg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute());
+  msg += "\nกดปุ่ม \"รับยา\" เมื่อกินยาแล้ว";
+  tgSend(msg);
+  logEvent("ir_present", msg);
+  Serial.println("[IR] ปิดเสียงเตือนเพราะตรวจพบคน");
+  updateDisplay();
+}
+
+void irResumeAlarm() {
+  if (!irSilenced) return;
+  irSilenced = false;
+  irRearmMs = 0;
+  if (state == ST_WAIT_RESPONSE) {
+    buzzer(true);
+    lastRemindMs = millis();      // เริ่มนับเตือนซ้ำใหม่ ไม่ให้ยิง Telegram ทันที
+    Serial.println("[IR] คนเดินออกแล้ว -> กลับมาเตือนต่อ");
+    logEvent("ir_absent", "ไม่พบคนหน้ากล่อง กลับมาเปิดเสียงเตือน");
+  }
+  updateDisplay();
+}
+
+// เรียกทุก loop: จัดการตอนมีคนมา/คนออก
+void handleIr() {
+#if IR_ENABLED
+  bool was = irPresent;
+  irPoll();
+
+  // ---- ตรวจเซนเซอร์ค้าง (อ่าน "มีคน" ตลอดเวลา) เพื่อไม่ให้เสียงเตือนถูกปิดถาวร ----
+  bool inAlarm = (state == ST_REMIND || state == ST_WAIT_RESPONSE || state == ST_VERIFY_FACE);
+  if (irPresent && !inAlarm && !irDisabled) {
+    if (irLowSinceMs == 0) irLowSinceMs = millis();
+    else if (millis() - irLowSinceMs >= IR_STUCK_MS) {
+      irDisabled = true;
+      if (irSilenced) irResumeAlarm();     // คืนเสียงเตือนทันที
+      String m = "⚠️ เซนเซอร์ IR อ่านค่า \"มีคน\" ค้างต่อเนื่อง — ปิดการใช้ IR ชั่วคราว "
+                 "เพื่อไม่ให้เสียงเตือนถูกปิดตลอดเวลา\nตรวจสาย/trimpot หรือถอดโมดูลออก";
+      tgSend(m);
+      logEvent("ir_stuck", m);
+      Serial.println("[IR] ค่าค้าง (LOW ต่อเนื่อง) -> ปิดฟังก์ชันปิดเสียงด้วย IR");
+      updateDisplay();
+    }
+  } else if (!irPresent) {
+    irLowSinceMs = 0;
+    if (irDisabled) {
+      irDisabled = false;
+      Serial.println("[IR] ค่ากลับมาปกติ -> เปิดฟังก์ชันปิดเสียงด้วย IR อีกครั้ง");
+      logEvent("ir_ok", "เซนเซอร์ IR กลับมาทำงานปกติ");
+      updateDisplay();
+    }
+  }
+
+  if (irDisabled) return;
+
+  if (irPresent && !was) {
+    lastIrLogMs = millis();
+    if (state == ST_REMIND || state == ST_WAIT_RESPONSE || state == ST_VERIFY_FACE) {
+      irSilenceAlarm();
+    } else {
+      // มีคนมาดูกล่องตอนไม่ได้เตือน: แค่บันทึกไว้ ไม่ต้องทำอะไร
+      logEvent("ir_present", "ตรวจพบผู้ใช้หน้ากล่อง (ไม่ได้อยู่ในช่วงเตือน)");
+    }
+  } else if (!irPresent && was) {
+    if (irSilenced && state == ST_WAIT_RESPONSE) irRearmMs = millis();
+    else logEvent("ir_absent", "ไม่พบผู้ใช้หน้ากล่องแล้ว");
+  }
+
+  if (irRearmMs && millis() - irRearmMs >= IR_REARM_MS) irResumeAlarm();
+
+  // กันเหนียว: ถ้าอยู่นิ่ง ๆ หน้ากล่องนาน ๆ ให้ปิดเสียงซ้ำ (กรณีมีคนกด reset/ไฟกระพริบ)
+  if (irPresent && irSilenced && state == ST_WAIT_RESPONSE &&
+      millis() - lastIrLogMs > 60000UL) {
+    lastIrLogMs = millis();
+    buzzer(false);
+    digitalWrite(PIN_LED, LOW);
+  }
+#endif
+}
+
+// ---------------------------------------------------------------- Telegram (Bot API ตรง)
+bool tgEnabled() {
+  return strlen(TELEGRAM_BOT_TOKEN) > 10 && strlen(TELEGRAM_CHAT_ID) > 0 && wifiOk;
+}
+
+void tgSend(const String &text) {
+  if (!tgEnabled()) { Serial.println("[TG] ปิดอยู่ (ไม่ตั้ง token/chat id หรือ WiFi หลุด)"); return; }
+  WiFiClientSecure client;
+  client.setInsecure();       // ใช้งานจริงควรใช้ setTrustAnchors()
+  client.setBufferSizes(512, 512);
+
+  HTTPClient http;
+  http.setTimeout(8000);
+  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/sendMessage";
+  if (!http.begin(client, url)) { Serial.println("[TG] begin failed"); return; }
+  http.addHeader("Content-Type", "application/json");
+
+  JsonDocument doc;
+  doc["chat_id"] = TELEGRAM_CHAT_ID;
+  doc["text"] = text;
+  String payload;
+  serializeJson(doc, payload);
+
+  int code = http.POST(payload);
+  Serial.printf("[TG] sendMessage -> %d\n", code);
+  http.end();
+}
+
+void tgPoll() {
+  if (!tgEnabled()) return;
+  if (millis() - lastTgPollMs < 3000) return;
+  lastTgPollMs = millis();
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setBufferSizes(512, 512);
+
+  HTTPClient http;
+  http.setTimeout(8000);
+  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN +
+               "/getUpdates?timeout=0&offset=" + String(tgLastUpdate + 1);
+  if (!http.begin(client, url)) return;
+  int code = http.GET();
+  if (code != 200) { http.end(); return; }
+  String body = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;
+
+  for (JsonObject msg : doc["result"].as<JsonArray>()) {
+    long upd = msg["update_id"] | 0L;
+    if (upd > tgLastUpdate) tgLastUpdate = upd;
+    String chatId = String((long)(msg["message"]["chat"]["id"] | 0L));
+    String text   = String((const char *)(msg["message"]["text"] | ""));
+    if (chatId != String(TELEGRAM_CHAT_ID)) continue;
+    text.toLowerCase();
+    if (text.indexOf("รับยา") >= 0 || text.indexOf("taken") >= 0) {
+      handleTakenPressed();
+    } else if (text.indexOf("snooze") >= 0 || text.indexOf("เลื่อน") >= 0) {
+      handleSnoozePressed();
+    } else if (text.indexOf("เวลา") >= 0 || text.indexOf("time") >= 0) {
+      DateTime t = nowTime();
+      char buf[64];
+      snprintf(buf, sizeof(buf), "🕒 เวลากล่องยา: %02d:%02d  %02d/%02d/%04d",
+               t.hour(), t.minute(), t.day(), t.month(), t.year());
+      String out = buf;
+      if (!rtcTimeValid(t)) out += "\n⚠️ เวลายังไม่ถูก (รอ NTP/WiFi)";
+      else if (!wifiOk)      out += "\n(ตอนนี้ offline ใช้เวลาจาก RTC)";
+      tgSend(out);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- backend REST
+void logEvent(const char *type, const String &detail) {
+  DateTime n = nowTime();
+  Serial.printf("[EVENT] %s | %s | pills=%u\n", type, detail.c_str(), pillsRemaining);
+  if (strlen(BACKEND_URL) == 0 || !wifiOk) return;
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(4000);
+  if (!http.begin(client, String(BACKEND_URL))) return;
+  http.addHeader("Content-Type", "application/json");
+
+  JsonDocument doc;
+  doc["device"] = WIFI_HOSTNAME;
+  doc["type"]   = type;
+  doc["detail"] = detail;
+  doc["pills"]  = pillsRemaining;
+  char ts[25];
+  snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d",
+           n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second());
+  doc["time"]  = ts;
+  doc["epoch"] = n.unixtime();
+
+  String payload;
+  serializeJson(doc, payload);
+  int code = http.POST(payload);
+  Serial.printf("[API] POST -> %d\n", code);
+  http.end();
+}
+
+// ---------------------------------------------------------------- จอ OLED
+void updateDisplay() {
+  if (!oledOk) return;
+  DateTime n = nowTime();
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(2);
+  oled.setCursor(0, 0);
+  oled.printf("%02d:%02d", n.hour(), n.minute());
+  oled.setTextSize(1);
+  oled.setCursor(78, 6);
+  oled.printf("%02d/%02d", n.day(), n.month());
+
+  oled.setCursor(0, 20);
+  oled.printf("Pills left: %u", pillsRemaining);
+
+  oled.setCursor(0, 32);
+  switch (state) {
+    case ST_IDLE:          oled.println(F("Status: idle"));     break;
+    case ST_REMIND:        oled.println(F("TAKE MEDICINE!"));    break;
+    case ST_WAIT_RESPONSE: oled.println(F("Waiting... TAKEN?")); break;
+    case ST_VERIFY_FACE:   oled.println(F("Scanning face..."));  break;
+  }
+
+  oled.setCursor(0, 44);
+  if (activeSlot >= 0) {
+    oled.printf("Dose: %s", DOSE_SCHEDULE[activeSlot].label);
+  } else if (snoozeSlot >= 0) {
+    DateTime s((uint32_t)snoozeUntilSec);
+    oled.printf("Snooze -> %02d:%02d", s.hour(), s.minute());
+  } else {
+    oled.printf("OK:%u Miss:%u Snz:%u", takenToday, missedToday, snoozeToday);
+  }
+
+  oled.setCursor(0, 56);
+#if IR_ENABLED
+  oled.printf("IR:%s", irDisabled ? "stuck" : (irPresent ? "person" : "clear"));
+  if (irSilenced) oled.print(F("  MUTED"));
+#else
+  oled.print(F("IR: off"));
+#endif
+  oled.display();
+}
+
+// ---------------------------------------------------------------- เริ่มเตือน
+void startReminder(int8_t slot) {
+  activeSlot = slot;
+  faceTries = 0;
+  lastRemindMs = 0;
+  remindStartedMs = millis();
+  state = ST_REMIND;
+  buzzer(true);
+  Serial.printf("[REMIND] มื้อ %s\n", DOSE_SCHEDULE[slot].label);
+}
+
+void handleRemind() {
+  if (!irSilenced) {
+    digitalWrite(PIN_LED, ((millis() / LED_BLINK_MS) % 2) ? HIGH : LOW);
+    buzzer(true);
+  }
+
+  if (lastRemindMs == 0) {
+    DateTime n = nowTime();
+    String msg = String("💊 ถึงเวลากินยา: ") + DOSE_SCHEDULE[activeSlot].label;
+    msg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute());
+    msg += "\nกดปุ่ม \"รับยา\" เมื่อกินแล้ว หรือ \"Snooze\" เพื่อเลื่อน 15 นาที";
+    msg += "\nหรือพิมพ์ 'รับยา' / 'snooze' ในแชทนี้";
+    tgSend(msg);
+    logEvent("remind", msg);
+    lastRemindMs = millis();
+  }
+  state = ST_WAIT_RESPONSE;
+}
+
+void handleResponse() {
+  if (!irSilenced) {
+    digitalWrite(PIN_LED, ((millis() / LED_BLINK_MS) % 2) ? HIGH : LOW);
+    // เตือนซ้ำทุก 3 นาที (เฉพาะตอนยังไม่ปิดเสียงด้วย IR)
+    if (millis() - lastRemindMs >= REPEAT_REMIND_MS) {
+      DateTime n = nowTime();
+      String msg = String("⏰ เตือนซ้ำ: ยังไม่ได้กินยา ") + DOSE_SCHEDULE[activeSlot].label;
+      msg += " (" + two(n.hour()) + ":" + two(n.minute()) + ")";
+      tgSend(msg);
+      logEvent("remind_again", msg);
+      lastRemindMs = millis();
+    }
+    buzzer(true);
+  }
+
+  if (millis() - remindStartedMs >= RESPONSE_TIMEOUT_MS) {
+    markMissed();
+    return;
+  }
+
+  if (btnEdge(btnTaken))  { handleTakenPressed();  return; }
+  if (btnEdge(btnSnooze)) { handleSnoozePressed(); return; }
+  tgPoll();
+}
+
+// ---------------------------------------------------------------- การตอบสนอง
+void handleTakenPressed() {
+  if (state != ST_WAIT_RESPONSE && state != ST_VERIFY_FACE) {
+    Serial.println("[BTN] กดรับยา แต่ยังไม่มีมื้อที่กำลังเตือน -> เพิกเฉย");
+    return;
+  }
+  buzzer(false);
+  digitalWrite(PIN_LED, LOW);
+  faceTries = 0;
+  lastFaceTryMs = 0;
+  state = ST_VERIFY_FACE;
+  logEvent("taken_button", "ผู้ใช้กดปุ่มรับยา -> เริ่มสแกนหน้า");
+}
+
+void handleSnoozePressed() {
+  if (state != ST_WAIT_RESPONSE && state != ST_VERIFY_FACE) return;
+  buzzer(false);
+  digitalWrite(PIN_LED, LOW);
+  DateTime n = nowTime();
+  snoozeSlot = activeSlot;
+  snoozeUntilSec = n.unixtime() + (uint32_t)SNOOZE_MINUTES * 60;
+  snoozeToday++;
+  String msg = String("😴 เลื่อนแจ้งเตือน ") + DOSE_SCHEDULE[activeSlot].label +
+               " ไปอีก " + String(SNOOZE_MINUTES) + " นาที";
+  tgSend(msg);
+  logEvent("snooze", msg);
+  activeSlot = -1;
+  state = ST_IDLE;
+  irSilenced = false;
+  irRearmMs = 0;
+  updateDisplay();
+}
+
+// ---------------------------------------------------------------- สแกนหน้า
+bool requestFaceVerify() {
+  if (!FACE_VERIFY_ENABLED) return true;
+  if (strlen(CAM_NODE_URL) == 0) {
+    Serial.println("[FACE] ยังไม่ได้ตั้ง CAM_NODE_URL -> ถือว่าผ่าน (โหมดทดสอบ)");
+    return true;
+  }
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(7000);
+  if (!http.begin(client, String(CAM_NODE_URL))) return false;
+  int code = http.GET();
+  bool ok = false;
+  if (code == 200) {
+    String body = http.getString();
+    Serial.printf("[FACE] %s\n", body.c_str());
+    JsonDocument doc;
+    if (!deserializeJson(doc, body)) ok = doc["match"] | false;
+  } else {
+    Serial.printf("[FACE] HTTP %d\n", code);
+  }
+  http.end();
+  return ok;
+}
+
+void handleFaceVerify() {
+  if (millis() - lastFaceTryMs < 1200) return;
+  lastFaceTryMs = millis();
+
+  if (requestFaceVerify()) {
+    markTaken(true);
+    return;
+  }
+  faceTries++;
+  if (faceTries >= MAX_FACE_TRIES) {
+    String msg = String("⚠️ ยืนยันใบหน้าไม่สำเร็จ ") + String(MAX_FACE_TRIES) +
+                 " ครั้ง ผู้สูงอายุอาจต้องได้รับการช่วยเหลือ";
+    tgSend(msg);
+    logEvent("face_fail", msg);
+    faceTries = 0;
+    lastRemindMs = millis();
+    if (!irSilenced) buzzer(true);
+    state = ST_WAIT_RESPONSE;
+  } else {
+    tgSend("❌ ใบหน้าไม่ตรง กรุณาลองใหม่");
+    logEvent("face_mismatch", "ใบหน้าไม่ตรง ลองใหม่ครั้งที่ " + String(faceTries));
+  }
+  updateDisplay();
+}
+
+// ---------------------------------------------------------------- บันทึกผล
+void markTaken(bool viaFace) {
+  buzzer(false);
+  digitalWrite(PIN_LED, LOW);
+  DateTime n = nowTime();
+  if (activeSlot >= 0) doseDone[activeSlot] = true;
+  takenToday++;
+  if (pillsRemaining > 0) pillsRemaining--;
+
+  String msg = String("✅ บันทึกการกินยาแล้ว: ") +
+               (activeSlot >= 0 ? String(DOSE_SCHEDULE[activeSlot].label) : String("-"));
+  msg += " เวลา " + two(n.hour()) + ":" + two(n.minute());
+  if (viaFace) msg += " (ยืนยันใบหน้าผ่าน)";
+  msg += "\nยาเหลือ " + String(pillsRemaining) + " เม็ด";
+  tgSend(msg);
+  logEvent("taken", msg);
+
+  activeSlot = -1;
+  state = ST_IDLE;
+  irSilenced = false;
+  irRearmMs = 0;
+  checkLowStock();
+  updateDisplay();
+}
+
+void markMissed() {
+  buzzer(false);
+  digitalWrite(PIN_LED, LOW);
+  if (activeSlot >= 0) doseMissed[activeSlot] = true;
+  missedToday++;
+  if (pillsRemaining > 0) pillsRemaining--;
+
+  String msg = String("❌ ลืมกินยา: ") +
+               (activeSlot >= 0 ? String(DOSE_SCHEDULE[activeSlot].label) : String("-"));
+  msg += "\nระบบปิดเสียงเตือนอัตโนมัติแล้ว และตัดยาออก 1 เม็ด";
+  tgSend(msg);
+  logEvent("missed", msg);
+
+  activeSlot = -1;
+  state = ST_IDLE;
+  irSilenced = false;
+  irRearmMs = 0;
+  checkLowStock();
+  updateDisplay();
+}
+
+// ---------------------------------------------------------------- น้ำหนักยา / แจ้งเตือนคลังยา
+void updatePillsFromScale() {
+  if (!scaleOk || LOADCELL_CALIBRATION == 0.0f) return;
+  if (!scale.is_ready()) return;
+  float grams = scale.get_units(3);
+  int n = (int)lroundf((grams - EMPTY_TRAY_WEIGHT_G) / PILL_WEIGHT_G);
+  if (n < 0) n = 0;
+  if (n != (int)pillsRemaining) {
+    Serial.printf("[SCALE] %.1f g -> %d เม็ด (เดิม %u)\n", grams, n, pillsRemaining);
+    pillsRemaining = (uint16_t)n;
+  }
+}
+
+void checkLowStock() {
+  if (pillsRemaining > LOW_STOCK_PILLS || lowStockWarned) return;
+  lowStockWarned = true;
+  String msg = "📦 ยาใกล้หมด! เหลือ " + String(pillsRemaining) + " เม็ด กรุณาเติมยา";
+  tgSend(msg);
+  logEvent("low_stock", msg);
+}
+
+void checkBattery() {
+#if ENABLE_BATTERY_CHECK
+  if (batteryWarned) return;
+  int raw = analogRead(BATTERY_ADC_PIN);
+  float v = (raw * 3.3f / 1023.0f) * BATTERY_DIVIDER;
+  if (v < BATTERY_LOW_VOLT) {
+    batteryWarned = true;
+    String msg = "🔋 แบตเตอรี่ต่ำ (" + String(v, 2) + " V) กรุณาชาร์จ";
+    tgSend(msg);
+    logEvent("low_battery", msg);
+  }
+#endif
+}
+
+// ---------------------------------------------------------------- สรุปรายวัน
+void dailySummary() {
+  String msg = "📊 สรุปรายวัน\n";
+  msg += "กินยาตรงเวลา: " + String(takenToday) + " ครั้ง\n";
+  msg += "ลืมกินยา: " + String(missedToday) + " ครั้ง\n";
+  msg += "เลื่อนเตือน: " + String(snoozeToday) + " ครั้ง\n";
+  msg += "ยาเหลือ: " + String(pillsRemaining) + " เม็ด";
+  tgSend(msg);
+  logEvent("daily_summary", msg);
+  summarySent = true;
+}
+
+// ---------------------------------------------------------------- ตรวจตาราง / snooze
+void rolloverIfNeeded(const DateTime &n) {
+  int32_t k = dayKeyOf(n);
+  if (k == todayKey) return;
+  todayKey = k;
+  for (uint8_t i = 0; i < DOSE_COUNT; i++) { doseDone[i] = false; doseMissed[i] = false; }
+  takenToday = 0; missedToday = 0; snoozeToday = 0;
+  summarySent = false;
+  lowStockWarned = false;
+  batteryWarned = false;
+  Serial.printf("[DAY] ขึ้นวันใหม่ %04d-%02d-%02d\n", n.year(), n.month(), n.day());
+}
+
+void checkSchedule(const DateTime &n) {
+  uint16_t nowMin = minutesOfDay(n);
+  for (uint8_t i = 0; i < DOSE_COUNT; i++) {
+    if (doseDone[i] || doseMissed[i]) continue;
+    uint16_t slotMin = (uint16_t)DOSE_SCHEDULE[i].hour * 60 + DOSE_SCHEDULE[i].minute;
+    if (nowMin >= slotMin && nowMin < slotMin + DOSE_WINDOW_MIN) {
+      startReminder((int8_t)i);
+      return;
+    }
+  }
+}
+
+void checkSnooze(const DateTime &n) {
+  if (snoozeSlot < 0) return;
+  if (n.unixtime() < snoozeUntilSec) return;
+  int8_t s = snoozeSlot;
+  snoozeSlot = -1;
+  startReminder(s);
+}
+
+// ---------------------------------------------------------------- WiFi / เวลา
+void connectWifi() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.hostname(WIFI_HOSTNAME);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("[WiFi] กำลังเชื่อมต่อ");
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TIMEOUT_MS) {
+    delay(300);
+    Serial.print('.');
+  }
+  Serial.println();
+  wifiOk = (WiFi.status() == WL_CONNECTED);
+  if (wifiOk) {
+    Serial.printf("[WiFi] OK  IP=%s  RSSI=%d dBm\n",
+                  WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    WiFi.setSleepMode(WIFI_MODEM_SLEEP);   // โหมดประหยัดพลังงาน (ยังรับปุ่ม/เสียงได้)
+  } else {
+    Serial.println("[WiFi] ต่อไม่ติด -> ทำงานแบบ offline (ใช้เวลาจาก RTC)");
+  }
+}
+
+uint32_t lastNtpSyncMs = 0;
+
+// ---------------------------------------------------------------- เวลา: NTP -> RTC
+// RTC เก็บ "เวลาท้องถิ่น" (UTC+7) เพื่อให้ nowTime() ใช้ง่าย
+void syncTimeFromNtp() {
+  if (!wifiOk) return;
+  static bool sntpStarted = false;
+  if (!sntpStarted) { configTime(0, 0, NTP_SERVER1, NTP_SERVER2); sntpStarted = true; }
+
+  time_t now = time(nullptr);
+  uint32_t t0 = millis();
+  while (now < 1700000000UL && millis() - t0 < 15000) {
+    delay(250);
+    now = time(nullptr);
+  }
+  lastNtpSyncMs = millis();
+  if (now < 1700000000UL) {
+    Serial.println("[TIME] NTP ไม่สำเร็จ -> ใช้เวลาจาก RTC");
+    return;
+  }
+  DateTime local((uint32_t)now + TZ_OFFSET_SEC);
+  Serial.printf("[TIME] NTP OK -> %04d-%02d-%02d %02d:%02d:%02d (UTC+7)\n",
+                local.year(), local.month(), local.day(),
+                local.hour(), local.minute(), local.second());
+  if (rtcOk) {
+    rtc.adjust(local);   // เขียนลง DS3231 + ล้าง OSF ให้เรียบร้อย
+    Serial.println("[TIME] เขียนเวลาลง RTC (DS3231) แล้ว");
+  }
+}
+
+// ซิงค์ซ้ำแบบไม่บล็อก (เรียกทุกวินาทีจาก loop) — ไม่ทำให้เสียง/ปุ่มค้าง
+void ntpResyncTick() {
+  if (!wifiOk) return;
+  time_t t = time(nullptr);
+  bool haveNtp = (t >= 1700000000UL);
+  if (!haveNtp) return;                       // SNTP ยังไม่มา ปล่อยให้รอบ boot จัดการ
+
+  uint32_t nowMs = millis();
+  bool due    = (lastNtpSyncMs == 0) || (nowMs - lastNtpSyncMs >= NTP_RESYNC_MS);
+  bool rtcBad = (rtcOk && !rtcTimeValid(rtc.now()));
+  if (!due && !rtcBad) return;
+
+  if (rtcOk) {
+    DateTime l((uint32_t)t + TZ_OFFSET_SEC);
+    rtc.adjust(l);
+    Serial.printf("[TIME] resync NTP -> RTC %04d-%02d-%02d %02d:%02d:%02d\n",
+                  l.year(), l.month(), l.day(), l.hour(), l.minute(), l.second());
+    if (rtcBad) logEvent("time_fixed", "ตั้งเวลา RTC จาก NTP สำเร็จ");
+  }
+  lastNtpSyncMs = nowMs;
+}
+
+// ---------------------------------------------------------------- setup
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  Serial.println(F("===== MedBox boot ====="));
+
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+  pinMode(PIN_BUZZER, OUTPUT);
+  noTone(PIN_BUZZER);
+  btnBegin(btnTaken);
+  btnBegin(btnSnooze);
+  irBegin();
+
+  // --- I2C + OLED ---
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.pins(PIN_I2C_SDA, PIN_I2C_SCL);   // ให้ Wire.begin() ที่ library เรียกเองใช้ขาเดียวกัน
+  Wire.setClock(100000);
+  // periphBegin=false สำคัญ: อย่าให้ library ไปเรียก Wire.begin() ทับขาที่ตั้งไว้
+  oledOk = oled.begin(SSD1306_SWITCHCAPVCC, 0x3C, false, false);
+  if (!oledOk) oledOk = oled.begin(SSD1306_SWITCHCAPVCC, 0x3D, false, false);
+  if (oledOk) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setCursor(0, 0);
+    oled.println(F("MedBox starting..."));
+    oled.display();
+    Serial.println("[OLED] OK");
+  } else {
+    Serial.println("[OLED] ไม่พบ (0x3C/0x3D) - ทำงานต่อโดยไม่มีจอ");
+  }
+
+  // --- RTC ---
+  rtcOk = rtc.begin(&Wire);
+  if (rtcOk) {
+    if (rtc.lostPower()) Serial.println("[RTC] lostPower -> ต้อง sync NTP");
+    DateTime n = rtc.now();
+    Serial.printf("[RTC] OK %04d-%02d-%02d %02d:%02d:%02d\n",
+                  n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second());
+  } else {
+    Serial.println("[RTC] ไม่พบ - ใช้เวลา NTP อย่างเดียว");
+  }
+
+  // --- Load cell ---
+  scale.begin(PIN_HX711_DT, PIN_HX711_SCK);
+  uint32_t t0 = millis();
+  while (!scale.is_ready() && millis() - t0 < 2000) delay(20);
+  scaleOk = scale.is_ready();
+  if (scaleOk) {
+    if (LOADCELL_CALIBRATION != 0.0f) {
+      scale.set_scale(LOADCELL_CALIBRATION);
+      Serial.printf("[HX711] OK (cal=%.2f)\n", LOADCELL_CALIBRATION);
+    } else {
+      Serial.println("[HX711] OK แต่ยังไม่คาลิเบรต -> ใช้จำนวนยาคงที่");
+    }
+  } else {
+    Serial.println("[HX711] ไม่พร้อม - ข้ามการชั่งน้ำหนัก");
+  }
+
+  // --- เครือข่าย + เวลา ---
+  connectWifi();
+  syncTimeFromNtp();
+
+  // --- ตรวจว่าเวลาที่จะใช้จริงถูกต้อง (กรณีเปลี่ยนถ่าน RTC ใหม่ / ยังไม่เคยตั้ง) ---
+  DateTime t = nowTime();
+  if (!rtcTimeValid(t)) {
+    Serial.printf("[TIME] เวลายังไม่ถูก (%04d-%02d-%02d) -> NTP ยังไม่สำเร็จ\n",
+                  t.year(), t.month(), t.day());
+    Serial.println("[TIME] ถ้าต้องการให้ตรงทันที: ต่อ WiFi ให้ติดแล้วรีสตาร์ท หรือตั้งผ่าน Telegram");
+    if (wifiOk) {
+      tgSend("⚠️ MedBox: เวลายังไม่ถูกต้อง (RTC เพิ่งรีเซ็ต) กำลังพยายามซิงค์ NTP ใหม่");
+      logEvent("time_invalid", "เวลายังไม่ถูกต้อง รอ NTP");
+    }
+  } else {
+    Serial.printf("[TIME] เวลาที่ใช้: %04d-%02d-%02d %02d:%02d:%02d\n",
+                  t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second());
+  }
+
+  // --- เริ่มต้นสถานะวันนี้ ---
+  DateTime n = nowTime();
+  rolloverIfNeeded(n);
+  updatePillsFromScale();
+  updateDisplay();
+
+  String bootMsg = "🔌 กล่องยาเริ่มทำงานแล้ว (MedBox online)";
+  bootMsg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute()) + " " + String(n.day()) + "/" + String(n.month());
+  if (!rtcTimeValid(n)) bootMsg += "\n⚠️ เวลายังไม่ถูก (รอ NTP)";
+  if (wifiOk) tgSend(bootMsg);
+  logEvent("boot", "อุปกรณ์เริ่มทำงาน");
+  Serial.printf("[READY] heap=%u B\n", ESP.getFreeHeap());
+}
+
+// ---------------------------------------------------------------- loop
+void loop() {
+  // IR sensor: ตรวจถี่ ๆ เพื่อปิดเสียงให้ทันทีเมื่อมีคนมา
+  handleIr();
+
+  // ปุ่ม: ตรวจถี่ ๆ เพื่อไม่ให้พลาดการกดสั้น
+  if (btnEdge(btnTaken))  handleTakenPressed();
+  if (btnEdge(btnSnooze)) handleSnoozePressed();
+
+  // LED กระพริบตอนกำลังเตือน (ยกเว้นตอนปิดเสียงด้วย IR)
+  if ((state == ST_REMIND || state == ST_WAIT_RESPONSE) && !irSilenced) {
+    digitalWrite(PIN_LED, ((millis() / LED_BLINK_MS) % 2) ? HIGH : LOW);
+  }
+
+  uint32_t nowMs = millis();
+  if (nowMs - lastCheckMs >= 1000) {
+    lastCheckMs = nowMs;
+    DateTime n = nowTime();
+    rolloverIfNeeded(n);
+
+    wifiOk = (WiFi.status() == WL_CONNECTED);
+    updatePillsFromScale();
+
+    // ซิงค์ NTP ซ้ำเป็นระยะ เพื่อให้ RTC ไม่เพี้ยน (ถ่านใหม่แล้วต้องแม่น) — ไม่บล็อก
+    ntpResyncTick();
+
+    switch (state) {
+      case ST_IDLE:
+        if (snoozeSlot >= 0) checkSnooze(n);
+        if (state == ST_IDLE) checkSchedule(n);
+        if (state == ST_IDLE) {
+          checkBattery();
+          checkLowStock();
+          if (n.hour() == DAILY_SUMMARY_HOUR && n.minute() == 0 && !summarySent) dailySummary();
+          if (wifiOk) tgPoll();
+        }
+        break;
+      case ST_REMIND:        handleRemind();      break;
+      case ST_WAIT_RESPONSE: handleResponse();    break;
+      case ST_VERIFY_FACE:   handleFaceVerify();  break;
+    }
+  }
+
+  if (nowMs - lastOledMs >= 1000) {
+    lastOledMs = nowMs;
+    updateDisplay();
+  }
+
+#if DEEP_SLEEP_ENABLED
+  // ต้องต่อ GPIO16 (D0) เข้ากับ RST เพื่อให้ตื่นได้
+  static uint32_t idleSince = 0;
+  if (state == ST_IDLE && snoozeSlot < 0) {
+    if (idleSince == 0) idleSince = millis();
+    if (millis() - idleSince > IDLE_CHECK_MS) {
+      Serial.println(F("[SLEEP] deep sleep"));
+      delay(50);
+      ESP.deepSleep((uint64_t)IDLE_CHECK_MS * 1000ULL, WAKE_RF_DEFAULT);
+    }
+  } else {
+    idleSince = 0;
+  }
+#endif
+
+  delay(5);
+}
+
+
+
+
+

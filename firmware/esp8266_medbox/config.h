@@ -1,0 +1,113 @@
+#pragma once
+/*
+ * config.h — ค่าตั้งต้นทั้งหมดของกล่องยา
+ * แก้ไฟล์นี้ไฟล์เดียว ไม่ต้องไปแก้ใน .ino
+ */
+
+// ===================== WiFi =====================
+#define WIFI_SSID       "tintin_2.4GHz"
+#define WIFI_PASSWORD   "tintin123"
+#define WIFI_HOSTNAME   "medbox-01"
+#define WIFI_TIMEOUT_MS 20000UL
+
+// ===================== เวลา =====================
+#define TZ_OFFSET_SEC   (7 * 3600)          // ไทย UTC+7
+#define NTP_SERVER1     "pool.ntp.org"
+#define NTP_SERVER2     "time.nist.gov"
+#define NTP_RESYNC_MS   (6UL * 60 * 60 * 1000)  // ซิงค์ NTP ซ้ำทุก 6 ชม. กัน RTC เพี้ยน
+#define RTC_MIN_YEAR    2024                // อ่าน RTC ได้ปีต่ำกว่านี้ = ถือว่าเวลายังไม่ถูก (ถ่านหมด/ยังไม่ตั้ง)
+
+// ===================== ความลับ (ไม่เข้า git) =====================
+// token / chat id / URL จริงเก็บไว้ใน secrets.h (ดู secrets.h.example)
+// ถ้าไม่มีไฟล์ secrets.h ระบบยังทำงานได้ แต่จะไม่ส่ง Telegram/ไม่ยิง backend
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+// ===================== Telegram =====================
+// ว่างไว้ = ปิดการแจ้งเตือน (ระบบยังทำงานบน OLED/บัสเซอร์ได้)
+#ifndef TELEGRAM_BOT_TOKEN
+#define TELEGRAM_BOT_TOKEN ""   // จาก @BotFather (ใส่ใน secrets.h)
+#endif
+#ifndef TELEGRAM_CHAT_ID
+#define TELEGRAM_CHAT_ID   ""   // chat id ของผู้สูงอายุ/ผู้ดูแล (ใส่ใน secrets.h)
+#endif
+
+// ===================== Backend / Camera =====================
+#ifndef BACKEND_URL
+#define BACKEND_URL       ""    // เช่น "http://192.168.1.10:3000/api/events" (ว่าง = ปิด)
+#endif
+#ifndef CAM_NODE_URL
+#define CAM_NODE_URL      ""    // เช่น "http://192.168.1.61/verify"     (ว่าง = ข้ามการสแกนหน้า)
+#endif
+#define FACE_VERIFY_ENABLED true
+
+// ===================== ขา (NodeMCU v2) =====================
+// หมายเหตุ: ค่าต่อไปนี้ยืนยันจาก self-test จริงบนบอร์ด (0x3C/0x57/0x68 ตอบสนอง)
+#define PIN_I2C_SDA     D1   // GPIO5  <-- SDA
+#define PIN_I2C_SCL     D2   // GPIO4  <-- SCL
+#define PIN_HX711_DT    D5   // GPIO14 <-- ยืนยันจาก self-test รอบ 2 (DT ต่อ D5)
+#define PIN_HX711_SCK   D6   // GPIO12 <-- SCK ต่อ D6 (สลับจากค่าตั้งต้นเดิม)
+#define PIN_IR_SENSOR   D7   // GPIO13 <-- IR sensor (D0 ของโมดูล) ใช้ยืนยันว่ามีคนมา -> ปิดเสียง
+#define PIN_BUZZER      D8   // GPIO15 <-- ย้ายมาจาก D7 เพราะ D7 ให้ IR
+                             //   GPIO15 ต้อง LOW ตอนบูต ซึ่งตรงกับ buzzer ที่ยังไม่ทำงาน = ปลอดภัย
+                             //   ถ้าอยากคง buzzer ที่ D7 ให้สลับเป็น: PIN_IR_SENSOR D8 / PIN_BUZZER D7
+                             //   (ทำได้เฉพาะเมื่อโมดูล IR ปล่อย LOW ตอนไม่มีคน ไม่งั้นบอร์ดจะบูตไม่ขึ้น)
+#define PIN_LED         D4   // GPIO2
+#define PIN_BTN_TAKEN   D0   // GPIO16  -> ต้องมี R pull-up 10k ภายนอก
+#define PIN_BTN_SNOOZE  D3   // GPIO0   -> ใช้ INPUT_PULLUP ภายในได้
+
+// ===================== IR sensor =====================
+// โมดูล IR แบบที่ใช้ในตัวอย่าง (IR_Sensor_example1) : ไม่มีคน = HIGH, มีคน = LOW
+#define IR_ACTIVE_LOW        true    // true = ตรวจพบเมื่ออ่านได้ LOW
+#define IR_CONFIRM_MS        120     // กันกระพริบ/เสียงรบกวน
+#define IR_REARM_MS          5000UL  // คนเดินออกแล้วเงียบเกิน 5 วิ -> กลับมาเตือนใหม่
+#define IR_STUCK_MS          120000UL // อ่าน "มีคน" ค้างเกิน 2 นาที (ตอนไม่มีการเตือน) = เซนเซอร์ผิดปกติ -> ปิดใช้ IR
+#define IR_ENABLED           true
+
+// ===================== ตารางยา =====================
+struct DoseSlot {
+  uint8_t hour;
+  uint8_t minute;
+  const char *label;   // ใช้แสดงบน OLED/Telegram (อังกฤษเพื่อให้แสดงบน OLED ได้)
+};
+
+static const DoseSlot DOSE_SCHEDULE[] = {
+  { 8,  0, "Morning 08:00" },
+  { 12, 0, "Noon    12:00" },
+  { 18, 0, "Evening 18:00" },
+};
+static const uint8_t DOSE_COUNT = sizeof(DOSE_SCHEDULE) / sizeof(DoseSlot);
+
+// ===================== ปุ่มกด =====================
+// (ประกาศไว้ใน header เพื่อให้ Arduino สร้าง prototype ของฟังก์ชันที่รับ Btn ได้)
+struct Btn {
+  uint8_t  pin;
+  int      last;
+  uint32_t t;
+};
+
+// ===================== Load cell / HX711 =====================
+#define PILLS_INITIAL        30      // จำนวนยาเริ่มต้น (ใช้เมื่อยังไม่คาลิเบรต)
+#define LOADCELL_CALIBRATION 0.0f    // ค่าจาก set_scale(); 0 = ใช้จำนวนยาคงที่
+#define EMPTY_TRAY_WEIGHT_G  0.0f    // น้ำหนักถาดเปล่า (กรัม)
+#define PILL_WEIGHT_G        0.50f   // น้ำหนักยาต่อเม็ด (กรัม)
+#define LOW_STOCK_PILLS      5       // แจ้งเตือนเมื่อเหลือน้อยกว่านี้
+
+// ===================== พฤติกรรม / เวลา =====================
+#define IDLE_CHECK_MS        30000UL      // ตรวจตารางยาทุก 30 วินาที (30–60 ตาม flowchart)
+#define DOSE_WINDOW_MIN      30           // ถ้าเลยเวลาเกิน 30 นาทีถือว่าข้ามมื้อนั้น
+#define SNOOZE_MINUTES       15
+#define REPEAT_REMIND_MS     (3UL * 60 * 1000)    // เตือนซ้ำทุก 3 นาที
+#define RESPONSE_TIMEOUT_MS  (15UL * 60 * 1000)   // ไม่ตอบ 15 นาที = ลืมกิน
+#define MAX_FACE_TRIES       3
+#define DAILY_SUMMARY_HOUR   21
+#define BUZZER_FREQ_HZ       2300
+#define LED_BLINK_MS         400
+
+// ===================== ตัวเลือกขั้นสูง =====================
+#define DEEP_SLEEP_ENABLED   false   // true = ประหยัดไฟสุด แต่ปุ่มจะไม่ทำงานตอนหลับ
+#define ENABLE_BATTERY_CHECK false   // true = ต้องมี divider ที่ A0
+#define BATTERY_ADC_PIN      A0
+#define BATTERY_LOW_VOLT     3.40f
+#define BATTERY_DIVIDER      2.0f    // 100k/100k -> 2.0

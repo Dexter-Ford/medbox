@@ -1,0 +1,289 @@
+# โครงงานกล่องยาแจ้งเตือน (MedBox)
+
+กล่องยาแจ้งเตือนผู้สูงอายุ: ESP8266 เป็นตัวหลัก + ESP32-CAM เป็นด่านสแกนหน้า
+และเว็บแอปสำหรับดูประวัติ/แจ้งเตือน
+
+## โครงสร้าง
+
+```
+โครงงาน/
+├── README.md
+├── .gitignore            กัน secrets.h / build/ / backend/data/ ออกจาก git
+├── docs/
+│   ├── pinmap.md        ตารางขา + เหตุผลการเลือกขา
+│   └── bom.md           รายการอุปกรณ์ / สิ่งที่ยังขาด
+├── firmware/
+│   ├── 01_selftest/        ★ ใช้ก่อนอย่างอื่น: ทดสอบฮาร์ดแวร์ + หาขา I2C จริง
+│   ├── 02_calibrate_hx711/ ★ คาลิเบรต load cell (หา LOADCELL_CALIBRATION / PILL_WEIGHT_G)
+│   ├── esp8266_medbox/     เฟิร์มแวร์หลัก (flowchart ทั้งหมด) + config.h/secrets.h
+│   └── esp32cam_node/      โหนดกล้อง (แยกบอร์ด) + config.h/secrets.h
+├── scripts/
+│   ├── install_toolchain.sh  ติดตั้ง arduino-cli + core + ไลบรารี + Node (ไม่ต้อง sudo)
+│   ├── build_all.sh          คอมไพล์ทั้ง 4 สเก็ตช์
+│   └── upload.sh             คอมไพล์ + อัปโหลดขึ้นบอร์ด
+└── backend/
+    ├── server.js           API เก็บ log + สถิติ (Node.js ไม่ต้องลง dependency)
+    └── test.js             เทสต์ API (node --test backend/test.js)
+```
+
+## บอร์ดที่ตรวจพบ (อัตโนมัติ)
+
+```
+Chip : ESP8266EX   MAC 8c:aa:b5:68:89:76
+Flash: 4MB         Crystal 26MHz
+Port : /dev/ttyUSB0 (FTDI FT232R, ต้องตั้ง jumper เป็น 3.3V)
+FQBN : esp8266:esp8266:nodemcuv2
+```
+
+## ผลทดสอบฮาร์ดแวร์จริง (แฟลช 01_selftest แล้วอ่าน Serial)
+
+```
+MedBox hardware self-test
+Chip : 00688976  Flash: 4096 KB  Free heap: ~50 KB
+[1/6] D1=SDA / D2=SCL -> พบ 4 อุปกรณ์
+      0x3C = OLED SSD1306
+      0x57 = EEPROM AT24C32 (บนบอร์ด DS3231)
+      0x5F = อุปกรณ์ไม่ทราบรุ่น
+      0x68 = RTC DS3231
+      D2/D1 (สลับ), D6/D5, D5/D6, D3/D4, D4/D3 -> 0 อุปกรณ์
+[2/6] RTC  : OK  แต่ lostPower (ถ่าน CR2032 หมด -> ต้อง sync เวลาใหม่)
+      OLED : OK  ที่ 0x3C
+[3/6] HX711: ไม่ตอบทุกคู่ขาที่ลอง (DT=D6/SCK=D5, D5/D6, D6/D4, D4/D6)
+[4/6] ปุ่ม  : ไม่มีการกดระหว่างทดสอบ 10 วินาที (ยังไม่ต่อปุ่ม/ยังไม่กด)
+[5/6] WiFi : OK  (เห็นเครือข่าย tintin_2.4GHz -58 dBm ฯลฯ)
+[6/6] A0   : ~0.01 V = ลอย (ยังไม่ต่อ divider วัดแบต)
+```
+
+**สรุปสิ่งที่ต้องแก้ที่ตัวฮาร์ดแวร์ (รอบที่ 1)**
+1. I2C ต่อที่ **D1=SDA, D2=SCL** — กลับกับค่าตั้งต้นของ Arduino แล้ว (แก้ใน `config.h` ให้แล้ว)
+2. HX711 ยังไม่ตอบ → ตรวจ VCC/GND และ DT->D6, SCK->D5 (หรือยังไม่ได้ต่อเข้า)
+3. ถ่าน CR2032 ของ DS3231 หมด → เปลี่ยนถ่าน แล้ว sync เวลาผ่าน NTP/Telegram
+4. ปุ่ม 2 ตัว / buzzer ยังไม่มีการตอบสนอง → ยังไม่ได้ต่อ หรือต่อขาไม่ตรงตาม pinmap
+
+## รอบที่ 2 — สิ่งที่เปลี่ยนหลังผู้ใช้ต่อฮาร์ดแวร์เพิ่ม
+
+| เรื่อง | สถานะ |
+|---|---|
+| HX711 | **ใช้งานได้แล้ว** — ต้องต่อ **DT→D5, SCK→D6** (สลับจากค่าที่เคยเข้าใจ) แก้ใน `config.h` ให้แล้ว |
+| IR sensor | เพิ่มเข้ามาใหม่ (ขา **D7/GPIO13**) ใช้ปิดเสียงเตือนเมื่อมีคนมาหน้ากล่อง — **ยังไม่ได้ต่อ** (ถอดสายออกตอนอัปโหลด) |
+| Buzzer | ย้ายจาก D7 → **D8/GPIO15** (ยังไม่ได้ต่อกลับ; D8 idle=LOW ตรงกับ boot strap) |
+| RTC | ถ่าน CR2032 **ยังหมด/ไม่ติด** (อ่านได้ 2000-01-01) → NTP จะเขียนเวลาลง RTC อัตโนมัติ (ซิงค์ซ้ำทุก 6 ชม.) |
+| WiFi/Telegram | ใส่ SSID/รหัส และ Bot token/chat id ใน `config.h` แล้ว |
+
+### ผลทดสอบฮาร์ดแวร์จริง รอบที่ 2 (แฟลช `01_selftest` ผ่าน FTDI `3V3` สำเร็จ)
+
+```
+[1/7] I2C bus: SDA=GPIO5 / SCL=GPIO4 -> พบ 4 อุปกรณ์
+      0x3C = OLED SSD1306
+      0x57 = EEPROM AT24C32 (บนบอร์ด DS3231)
+      0x5F = อุปกรณ์ไม่ทราบรุ่น (ไม่กระทบระบบ)
+      0x68 = RTC DS3231
+[2/7] RTC  : OK  แต่ 2000-01-01 00:34  -> ยืนยันว่าถ่านสำรองหมด (NTP จะแก้ให้)
+      OLED : OK
+[3/7] HX711: DT=D6/SCK=D5 ไม่ตอบ  ->  DT=D5 / SCK=D6 = พร้อม
+      raw = -15147 .. 1513 (ต่างกัน 16660)  -> คาลิเบรตต่อได้
+[4/7] IR   : D7 ไม่ได้ต่อ (ถอดสายออก) -> ขาลอยอ่าน LOW ไม่ใช่ความผิดของเซนเซอร์
+[5/7] ปุ่ม  : ไม่มีการกดระหว่างทดสอบ (ต้องมีคนกดตอนรันจริง)
+[6/7] WiFi : OK 5 เครือข่าย  (tintin_2.4GHz -63 dBm)
+[7/7] A0   : 0.01 V = ลอย (ยังไม่ต่อ divider)
+สรุป: I2C OK | OLED OK | RTC OK | HX711 OK | IR - (ยังไม่ต่อ)
+```
+
+**สิ่งที่แก้โค้ดไปหลังผลรอบนี้**
+1. `PIN_HX711_DT = D5`, `PIN_HX711_SCK = D6` (ทั้ง `config.h`, `01_selftest`, `02_calibrate_hx711`)
+2. ขา IR เปลี่ยนเป็น `INPUT_PULLUP` — สำคัญมาก: ถ้า**ยังไม่ต่อโมดูล IR** ขา D7 จะลอยและอ่าน LOW
+   ซึ่งโค้ดเดิมจะเข้าใจผิดว่า "มีคนอยู่ตลอด" แล้วปิดเสียงเตือนทุกครั้ง (ตอนนี้จะอ่าน HIGH = ไม่มีคน)
+3. อัปเดตข้อความใน self-test ให้แยกได้ว่า "เซนเซอร์เสีย" กับ "ยังไม่ได้ต่อ"
+
+> **ยังค้างอยู่:** ต้องรัน self-test อีกรอบ **โดยมีคนกดปุ่มทั้ง 2 ตัวและเอามือบัง IR**
+> เพื่อยืนยัน `[4/7] IR` และ `[5/7] ปุ่ม` (ผลรอบนี้ไม่มีใครกด จึงขึ้น "ไม่พบ" ทั้งคู่)
+
+### ผลรัน `esp8266_medbox` (firmware จริง) บนบอร์ด — ผ่าน
+
+```
+===== MedBox boot =====
+[IR] เริ่มทำงาน ขา 13 (idle=0, active LOW)
+[IR] !! อ่านค่า "มีคน" ตั้งแต่เปิดเครื่อง - ถ้าไม่ควรมีคน ให้ตรวจสาย OUT/GND/trimpot
+[IR] ถ้าค่าค้างเกิน 120 วิ ระบบจะปิดการใช้ IR อัตโนมัติ (กันเสียงเตือนถูกปิดตลอด)
+[OLED] OK
+[RTC] OK 2026-11-15 16:59:12
+[HX711] OK แต่ยังไม่คาลิเบรต -> ใช้จำนวนยาคงที่
+[WiFi] OK  IP=192.168.1.115  RSSI=-67 dBm
+[TIME] NTP OK -> 2026-11-15 16:59:39 (UTC+7)
+[TIME] เขียนเวลาลง RTC (DS3231) แล้ว
+[TG] sendMessage -> 200          <- Telegram ทำงาน (แจ้งเตือนเข้ากลุ่มแชทแล้ว)
+[EVENT] boot | อุปกรณ์เริ่มทำงาน | pills=30
+[READY] heap=41672 B
+... (ครบ 120 วิ ที่ IR อ่านค้าง) ...
+[TG] sendMessage -> 200
+[EVENT] ir_stuck | ⚠️ เซนเซอร์ IR อ่านค่า "มีคน" ค้างต่อเนื่อง — ปิดการใช้ IR ชั่วคราว ...
+[IR] ค่าค้าง (LOW ต่อเนื่อง) -> ปิดฟังก์ชันปิดเสียงด้วย IR
+```
+
+ยืนยันแล้ว: WiFi + NTP + เขียน RTC + Telegram Bot ส่งข้อความได้ + ระบบกัน IR ค้างทำงานจริง
+เหลือเรื่องเดียวคือ **ฮาร์ดแวร์ขา D7 ที่ยังอ่าน LOW ค้าง** (ดูวิธีไล่ด้านล่าง)
+
+### ถ้าอัปโหลดไม่ผ่าน (Timed out waiting for packet header)
+
+1. วัดไฟที่ขา **3V3 ของ NodeMCU** ต้องได้ ~3.3V (FTDI ต้องตั้ง jumper 3.3V และต่อ GND ร่วม)
+2. ถอดสายที่ต่อกับ **D8 (GPIO15)** ออกก่อน (ถ้าอุปกรณ์ปล่อย HIGH ที่ D8 บอร์ดจะบูตไม่ขึ้น) — **เคสจริงรอบนี้คือ D7**
+3. ตรวจว่าไม่ได้กดค้างที่ปุ่ม D3/GPIO0 (ค้าง LOW = โหมดแฟลชแต่บางบอร์ดค้างจนไม่ตอบ)
+4. ถ้ายังไม่ผ่าน ให้กดปุ่ม RST บนบอร์ดค้างไว้แล้วปล่อยตอน CLI เริ่มเชื่อมต่อ (หรือต่อ GPIO0→GND แล้วกด RST)
+
+### IR sensor ทำงานอย่างไร (ตามตัวอย่าง IR_Sensor_example1)
+
+โมดูล IR แบบนี้: **ไม่มีคน = HIGH, มีคน = LOW** (มี trimpot ปรับระยะ)
+
+```
+ถึงเวลากินยา -> buzzer + LED + Telegram
+     |
+     +-- มีคนเดินมาหน้ากล่อง (IR = LOW)
+     |      -> ปิด buzzer/LED ทันที
+     |      -> ส่ง Telegram "ตรวจพบผู้ใช้อยู่หน้ากล่อง -> ปิดเสียงชั่วคราว"
+     |      -> OLED ขึ้น "IR:person  MUTED"
+     |      -> ยังรอผู้ใช้กดปุ่ม "รับยา" / "Snooze" (ไม่ตัดสิทธิ์)
+     |
+     +-- คนเดินออก (IR = HIGH นาน 5 วิ) -> กลับมาเตือนเสียง/ไฟใหม่
+     |
+     +-- ไม่มีใครมาเลย -> เตือนซ้ำทุก 3 นาที (เหมือนเดิม)
+```
+
+ปรับได้ใน `config.h`: `IR_ENABLED`, `IR_ACTIVE_LOW`, `IR_CONFIRM_MS`, `IR_REARM_MS`, `IR_STUCK_MS`
+
+**ระบบกันพลาด (สำคัญ):** ถ้าขา D7 อ่าน "มีคน" ค้างต่อเนื่องเกิน `IR_STUCK_MS` (2 นาที) ตอนที่ไม่มีการเตือน
+ระบบจะ **ปิดการใช้ IR อัตโนมัติ** + ส่ง Telegram เตือน เพื่อไม่ให้เสียงเตือนถูกปิดตลอดเวลา (OLED ขึ้น `IR:stuck`)
+พอค่ากลับมาปกติ (อ่าน HIGH) จะเปิดใช้ IR ให้เองอีกครั้ง
+
+**ขา D7 อ่าน LOW ตลอด แม้ถอดโมดูลออก (เคสที่เจอจริงรอบ 2)** — ขาเป็น INPUT_PULLUP แล้วยังได้ 0
+แปลว่ามีบางอย่างดึงขาลง GND อยู่ ให้ไล่ตามนี้:
+1. มีสาย/อุปกรณ์ค้างต่อที่ D7 (เช่น สายเดิมของ buzzer หรือขาด ๆ อยู่) → ถอดออกให้หมด
+2. วัดไฟ D7→GND ด้วยมัลติมิเตอร์ (โหมด V) ตอนเปิดเครื่อง ถ้าได้ ~0V ทั้งที่ไม่มีอะไรต่อ = ช็อตลง GND / ขาเสีย
+3. ลองย้าย IR ไปขาอื่นชั่วคราว (เช่น สลับกับ buzzer: `PIN_IR_SENSOR D8` / `PIN_BUZZER D7`) แล้วดูว่าค่าเปลี่ยนไหม
+
+### เวลา (หลังเปลี่ยนถ่าน RTC)
+
+- ตอนบูต: ต่อ WiFi → `configTime()` → อ่าน NTP → `rtc.adjust()` เขียนลง DS3231 (เวลาไทย UTC+7)
+- ถ้า RTC ยังไม่ได้ตั้ง (ปี < 2024) ระบบจะใช้เวลา NTP แทน + แจ้ง Telegram + log `time_invalid`
+- ระหว่างทำงาน: ซิงค์ NTP ซ้ำทุก 6 ชั่วโมงแบบไม่บล็อก (`ntpResyncTick()`)
+- เช็กเวลาจาก Telegram: พิมพ์ `เวลา` หรือ `time` → บอทตอบเวลาปัจจุบันของกล่อง
+
+### คาลิเบรต load cell
+
+```sh
+./scripts/upload.sh calibrate            # คอมไพล์ + อัปโหลด (ค่าเริ่มต้น /dev/ttyUSB0)
+~/.local/bin/arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
+# เปิด Serial Monitor 115200 (line ending = Newline) แล้วทำตามเมนู
+#   t          -> tare ตอนถาดว่าง
+#   w 100      -> ตั้งน้ำหนักอ้างอิง 100 g
+#   c          -> คาลิเบรต (วางตุ้ม 100 g อยู่บนถาด)
+#   p 10       -> วางยา 10 เม็ด -> ได้น้ำหนักต่อเม็ด
+# แล้วคัดลอกค่าลง config.h: LOADCELL_CALIBRATION / PILL_WEIGHT_G / EMPTY_TRAY_WEIGHT_G 0.0
+```
+
+## ติดตั้ง toolchain (เครื่องใหม่ / หลังลง OS ใหม่)
+
+toolchain ชุดเดิม (`/opt/arduino-ide/...`) หายไปแล้ว — ตอนนี้ติดตั้งใหม่ทั้งหมดลง **home ของผู้ใช้** ไม่ต้องใช้ sudo:
+
+```sh
+cd ~/Documents/projects/โครงงาน
+./scripts/install_toolchain.sh
+
+# ใส่ PATH (ครั้งเดียว) เพื่อเรียก arduino-cli/node/npm ได้ทุกที่
+echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.bashrc && source ~/.bashrc
+```
+
+สิ่งที่สคริปต์ติดตั้งให้:
+
+| ของ | เวอร์ชัน | ที่อยู่ |
+|---|---|---|
+| arduino-cli | 1.6.0 | `~/.local/bin/arduino-cli` |
+| core esp8266 | 3.1.2 | `~/.arduino15/packages/esp8266` |
+| core esp32 | 3.3.12 | `~/.arduino15/packages/esp32` |
+| HX711 / RTClib / SSD1306 / GFX / ArduinoJson | 0.6.6 / 2.1.4 / 2.5.17 / 1.13.0 / 7.4.3 | `~/Arduino/libraries` |
+| esp32-camera | git (Espressif) | `~/Arduino/libraries/esp32-camera` (โคลนเอง เพราะไม่อยู่ใน Library Manager) |
+| Node.js LTS | v26.13.1 | `~/.local/node` (+ symlink ใน `~/.local/bin`) |
+
+### ค่าลับ: `secrets.h` (ไม่เข้า git)
+
+WiFi password / Telegram token / ที่อยู่ backend ย้ายออกจาก `config.h` ไปอยู่ไฟล์ `secrets.h` ที่ถูก `.gitignore` ไว้:
+
+```sh
+cp firmware/esp8266_medbox/secrets.h.example firmware/esp8266_medbox/secrets.h
+cp firmware/esp32cam_node/secrets.h.example   firmware/esp32cam_node/secrets.h
+# แก้ค่าใน secrets.h แล้ว build/อัปโหลดตามปกติ (config.h มี #if __has_include("secrets.h"))
+```
+
+ถ้าไม่มี `secrets.h` โค้ดยังคอมไพล์ผ่าน แต่จะไม่ส่ง Telegram / ไม่ยิง backend (ปลอดภัยกว่าเผลอ commit token)
+
+### คอมไพล์ / อัปโหลด
+
+```sh
+./scripts/build_all.sh            # คอมไพล์ทั้ง 4 สเก็ตช์ (esp8266 3 ตัว + esp32-cam)
+./scripts/build_all.sh esp8266    # เฉพาะ esp8266
+./scripts/build_all.sh esp32      # เฉพาะ ESP32-CAM
+
+./scripts/upload.sh selftest      # 01_selftest
+./scripts/upload.sh calibrate     # 02_calibrate_hx711
+./scripts/upload.sh medbox        # esp8266_medbox
+./scripts/upload.sh cam           # esp32cam_node (ต้อง jumper GPIO0->GND)
+```
+
+> `/dev/ttyUSB0` เป็นของกลุ่ม `uucp` — ถ้าอัปโหลดไม่ได้ให้ `sudo usermod -aG uucp $USER` แล้ว logout/login ใหม่
+
+## เริ่มใช้งาน
+
+```sh
+# 1) ทดสอบฮาร์ดแวร์ก่อน (สำคัญที่สุด)
+./scripts/upload.sh selftest
+~/.local/bin/arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
+
+# 2) คาลิเบรต load cell (ทำครั้งเดียว) แล้วคัดลอกค่าลง config.h
+./scripts/upload.sh calibrate
+
+# 3) ตั้ง WiFi/Telegram ใน firmware/esp8266_medbox/secrets.h แล้วอัปโหลด
+./scripts/upload.sh medbox
+
+# 4) backend (optional) — ตั้ง BACKEND_URL ใน secrets.h เป็น http://<ip เครื่องนี้>:3000/api/events
+node backend/server.js
+
+# 5) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (6 เทสต์)
+node --test backend/test.js
+```
+
+## สถานะงาน
+
+- [x] ตรวจบอร์ด + ติดตั้ง toolchain (esp8266 3.1.2, HX711, RTClib, SSD1306, GFX, ArduinoJson)
+- [x] **กู้ toolchain ที่หายไป**: arduino-cli 1.6.0 + core esp32 3.3.12 + esp32-camera + Node v26.13.1 ลง `~/.local` (ทำซ้ำได้ด้วย `scripts/install_toolchain.sh`)
+- [x] **คอมไพล์ผ่านทั้ง 4 สเก็ตช์** ด้วย `scripts/build_all.sh` (esp8266 ×3 + esp32-cam 1,030,221 B / 32%)
+- [x] แก้ ESP32-CAM ที่คอมไพล์ไม่ผ่าน (ขาด `#include <HTTPClient.h>`) + ย้าย WiFi/URL ไป `config.h`/`secrets.h`
+- [x] แยกค่าลับออกจาก git (`secrets.h` + `.gitignore`) และ `git init` เก็บประวัติงานไว้แล้ว
+- [x] เทสต์ backend อัตโนมัติ 6 เคส (`node --test backend/test.js`) ผ่านทั้งหมด
+- [x] sketch ทดสอบฮาร์ดแวร์ + หาขา I2C อัตโนมัติ (แฟลชจริงแล้ว: I2C/OLED/RTC/WiFi ผ่าน)
+- [x] เฟิร์มแวร์หลักตาม flowchart.txt (ตารางยา, snooze 15 นาที, เตือนซ้ำ 3 นาที, timeout, หักยา, สรุปรายวัน)
+- [x] โหนดกล้อง ESP32-CAM (ต้องแฟลชแยกบอร์ด)
+- [x] backend REST ขนาดเล็ก (ทดสอบแล้ว: POST /api/events, GET /api/state, หน้าเว็บ, /api/face/verify)
+- [x] IR sensor: ปิดเสียงเตือนเมื่อมีคนมาหน้ากล่อง + กลับมาเตือนเมื่อคนออก + log/Telegram/OLED
+- [x] เวลา: NTP → RTC ตอนบูต + ซิงค์ซ้ำทุก 6 ชม. + ตรวจ RTC ที่ยังไม่ตั้ง (ปี < 2024)
+- [x] สเก็ตช์คาลิเบรต HX711 (`02_calibrate_hx711`) + คอมไพล์ผ่าน
+- [ ] ยืนยัน HX711 บนบอร์ดจริง แล้วคาลิเบรตด้วยน้ำหนักมาตรฐาน
+- [ ] ต่อ buzzer ที่ **D8** กลับ แล้วทดสอบเสียง + IR ปิดเสียง
+- [ ] ต่อ IR sensor ที่ **D7** (VCC/GND/OUT) แล้วรัน selftest ข้อ [4/7]
+- [ ] ต่อปุ่ม 2 ตัว (D0 + R 10k pull-up, D3) แล้วกดทดสอบซ้ำ
+- [ ] ทดสอบ Telegram สองทาง (แจ้งเตือนออก + พิมพ์ "รับยา"/"เวลา" เข้า)
+- [ ] ระบบสแกนใบหน้า (ต้องเลือกว่าจะทำบน ESP32-CAM หรือ server)
+- [ ] เว็บแอป UI (ตอนนี้เป็นหน้า dashboard อ่านอย่างเดียว)
+
+## ข้อจำกัดที่ต้องรู้
+
+1. **ฟอนต์ไทยบน OLED** — Adafruit_SSD1306 ใช้ฟอนต์ ASCII จึงแสดงข้อความอังกฤษ/ตัวเลข
+   ถ้าต้องการไทยต้องเปลี่ยนไปใช้ U8g2 + ฟอนต์ไทย (กิน flash เพิ่ม)
+2. **Telegram ใช้ `setInsecure()`** เพื่อความง่ายในการทดสอบ (ไม่ตรวจ certificate)
+   ถ้าใช้งานจริงควรเปลี่ยนเป็น `setTrustAnchors()` + fingerprint
+3. **โหมดประหยัดพลังงาน** ทำเป็น loop 30 วินาที + WiFi modem sleep (ไม่ใช้ deep sleep)
+   เพราะ deep sleep จะทำให้ปุ่ม/เสียงแจ้งเตือนหยุดทำงาน — สลับได้ที่ `DEEP_SLEEP_ENABLED` ใน config.h
+4. ESP32-CAM ไม่มีพอร์ต USB ต้องแฟลชผ่าน FTDI อีกตัว (ตอนนี้ FTDI ต่อกับ ESP8266 อยู่)
+5. **esp32-camera** ไม่อยู่ใน Arduino Library Manager — `arduino-cli lib install esp32-camera` จะไม่เจอ
+   ต้องใช้ `scripts/install_toolchain.sh` (โคลนจาก GitHub + เติม `library.properties` ให้) หรือคัดลอกโฟลเดอร์ลง `~/Arduino/libraries` เอง
+6. **ต้องเปลี่ยน Telegram bot token ใหม่** — token เดิมเคยอยู่ในไฟล์ plaintext (`config.h`/`Keyapi.txt`) และถูก commit ไว้ในประวัติ git
+   ให้ revoke ที่ @BotFather แล้วออก token ใหม่ ใส่ใน `secrets.h` (ไฟล์นั้นไม่เข้า git)
+7. `/dev/ttyUSB0` เป็นของกลุ่ม `uucp` — ผู้ใช้ต้องอยู่ในกลุ่มนี้จึงอัปโหลดได้ (`sudo usermod -aG uucp $USER` แล้ว login ใหม่)

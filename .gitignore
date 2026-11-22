@@ -1,0 +1,19 @@
+# ---- Arduino build output ----
+build/
+*.bin
+*.elf
+*.map
+*.hex
+
+# ---- runtime data ของ backend ----
+backend/data/
+
+# ---- ไฟล์ที่มีความลับ (ห้าม commit) ----
+Keyapi.txt
+secrets.h
+firmware/**/secrets.h
+
+# ---- OS / editor ----
+.DS_Store
+*.swp
+*~
