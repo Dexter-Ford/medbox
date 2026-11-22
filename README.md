@@ -26,7 +26,7 @@
 │   ├── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
 │   └── face_recog.py         ★ รู้จำใบหน้า (OpenCV LBPH): enroll / match / info / selftest
 └── backend/
-    ├── server.js           API เก็บ log + สถิติ (Node.js ไม่ต้องลง dependency)
+    ├── server.js           API เก็บ log + สถิติ + /enroll (dashboard และหน้าลงทะเบียนใบหน้า)
     └── test.js             เทสต์ API (node --test backend/test.js)
 ```
 
@@ -296,10 +296,12 @@ node backend/server.js
 # 5) ระบบสแกนใบหน้า (ทำครั้งเดียว) — ติดตั้ง OpenCV แล้วลงทะเบียนใบหน้าผู้สูงอายุ
 python3 -m pip install --user opencv-contrib-python-headless numpy
 python3 scripts/face_recog.py selftest                       # ต้องได้ {"ok": true, ...}
+#    วิธีง่ายสุด: เปิด http://localhost:3000/enroll ในเบราว์เซอร์ ใส่ชื่อ กด "เปิดกล้อง" แล้ว "ถ่าย + ลงทะเบียน"
+#    หรือจะใช้ curl ก็ได้:
 curl --data-binary @ยาย.jpg "http://127.0.0.1:3000/api/face/enroll?name=ยาย"
 python3 scripts/face_recog.py info                           # ดูรายชื่อที่ลงทะเบียนแล้ว
 
-# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (11 เทสต์)
+# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (12 เทสต์)
 node --test backend/test.js
 ```
 
@@ -331,6 +333,7 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 | POST | `/api/face/enroll?name=ยาย` | body = ภาพ JPEG/PNG → ครอปหน้าเก็บเป็นตัวอย่าง (ทำซ้ำได้หลายรูป) |
 | POST | `/api/face/verify` | body = ภาพจากกล้อง → `{match, name, confidence, threshold, savedAs}` |
 | GET | `/api/face/enrolled` | รายชื่อ + จำนวนตัวอย่างของแต่ละคน |
+| GET | `/enroll` | **หน้าลงทะเบียน/ทดสอบใบหน้าผ่านเบราว์เซอร์** (ใช้กล้องเว็บแคม หรืออัปโหลด/ถ่ายจากมือถือ) |
 | GET | `/api/health` | เพิ่ม `face: {recognizer, scriptFound, enrolled, samples, threshold}` |
 
 ### ผลทดสอบจริง (22 พ.ย. 2026)
@@ -338,11 +341,12 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 | สถานการณ์ | ผล |
 |-----------|-----|
 | ลงทะเบียน 2 รูป (คนเดียวกัน คนละภาพ) | `{"ok":true,"samples":2}` |
+| ลงทะเบียนผ่านหน้าเว็บ `/enroll` (เว็บแคม/อัปโหลด) | ใช้ `getUserMedia` → ส่งภาพเข้า API เดียวกันได้ทันที |
 | สแกนภาพที่ลงทะเบียนไว้ | `match:true, name:"obama", confidence:0.0` |
 | สแกนใบหน้าคนอื่น | `match:false, nearest:"obama", confidence:101.2` (> 70) |
 | ภาพที่ไม่มีใบหน้า | `match:false, reason:"ไม่พบใบหน้าในภาพ"` |
 | ภาพเสีย/อ่านไม่ได้ | HTTP 501 `face recognizer unavailable` + เก็บภาพไว้ตรวจ |
-| `node --test backend/test.js` | **ผ่าน 11/11** |
+| `node --test backend/test.js` | **ผ่าน 12/12** |
 
 ## โหมดเดโม + คำสั่ง Telegram
 
@@ -397,7 +401,8 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 - [x] **โหมดเดโม** `DEMO_MODE` ใน config.h (ย่นเวลาเตือนซ้ำ/timeout/snooze สำหรับสาธิต)
 - [x] **คำสั่ง Telegram ขาเข้า** ครบ: รับยา, snooze, เวลา, สถานะ, ทดสอบ, ช่วย
 - [x] `docs/demo.md` สคริปต์สาธิต 10 นาที + แผนสำรอง + Q&A
-- [ ] เว็บแอป UI (ตอนนี้เป็นหน้า dashboard อ่านอย่างเดียว)
+- [x] **หน้า `/enroll`** ลงทะเบียน/ทดสอบใบหน้าผ่านเบราว์เซอร์ (เว็บแคม + อัปโหลด/ถ่ายจากมือถือ)
+- [ ] เว็บแอป UI เต็มรูปแบบ (dashboard ยังอ่านอย่างเดียว — ยังไม่มีหน้าแก้ตารางยา/ดูรายงานย้อนหลัง)
 
 ## ข้อจำกัดที่ต้องรู้
 

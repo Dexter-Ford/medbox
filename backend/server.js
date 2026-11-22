@@ -230,7 +230,118 @@ function dashboardHtml(state, recent) {
 <table><thead><tr><th>เวลา</th><th>เหตุการณ์</th><th>รายละเอียด</th><th>ยาเหลือ</th></tr></thead>
 <tbody>${rows || '<tr><td colspan="4">ยังไม่มีข้อมูล</td></tr>'}</tbody></table>
 <p class="muted">อัปเดตอัตโนมัติทุก 30 วินาที · API: <a href="/api/state">/api/state</a> ·
-<a href="/api/events?limit=50">/api/events</a></p>
+<a href="/api/events?limit=50">/api/events</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a></p>
+</body></html>`;
+}
+
+/**
+ * หน้าลงทะเบียน/ทดสอบใบหน้าผ่านเบราว์เซอร์ (ไม่ต้องใช้ curl)
+ * ใช้ getUserMedia บน localhost หรือช่อง "เลือกไฟล์/ถ่ายรูป" บนมือถือ (http บน LAN กล้องจะถูกบล็อก)
+ */
+function enrollHtml(people, threshold) {
+  const list = people.length
+    ? `<ul>${people
+        .map((p) => `<li><b>${p.name.replace(/</g, '&lt;')}</b> — ${p.samples} รูป</li>`)
+        .join('')}</ul>`
+    : '<p class="muted">ยังไม่มีใครลงทะเบียน</p>';
+
+  return `<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ลงทะเบียนใบหน้า - MedBox</title>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
+  h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:18px 0 8px;color:#cbd5e1}
+  .grid{display:flex;gap:16px;flex-wrap:wrap;margin-top:16px}
+  .box{background:#1e293b;border-radius:12px;padding:16px;flex:1 1 320px;min-width:300px}
+  video{width:100%;max-width:360px;border-radius:10px;background:#0b1220;margin-top:10px;transform:scaleX(-1)}
+  label{display:block;margin:8px 0;font-size:14px}
+  input[type=text],input:not([type]){width:100%;padding:8px;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#e2e8f0}
+  input[type=file]{color:#cbd5e1;font-size:13px}
+  button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:14px;cursor:pointer;margin:6px 6px 0 0}
+  button:disabled{background:#475569;cursor:not-allowed}
+  pre{background:#0b1220;border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+  a{color:#60a5fa}.muted{color:#94a3b8;font-size:13px}
+</style></head>
+<body>
+<h1>ลงทะเบียนใบหน้า</h1>
+<p class="muted">เกณฑ์ผ่าน: ระยะ LBPH ≤ ${threshold} · แนะนำ 2–3 รูปต่อคน (หน้าตรง แสงพอ ไม่สวม mask)</p>
+<div class="grid">
+  <div class="box">
+    <label>ชื่อ <input id="name" placeholder="เช่น ยายสมศรี" autocomplete="off"></label>
+    <button id="camBtn">เปิดกล้อง</button>
+    <button id="shotBtn" disabled>ถ่าย + ลงทะเบียน</button>
+    <video id="v" playsinline autoplay muted></video>
+    <p class="muted">กล้องในเบราว์เซอร์ใช้ได้เมื่อเปิดผ่าน <code>localhost</code> —
+      จากมือถือให้ใช้ช่อง "เลือกไฟล์/ถ่ายรูป" ด้านล่างแทน</p>
+    <label>หรือเลือกไฟล์/ถ่ายจากมือถือ <input id="file" type="file" accept="image/*" capture="user"></label>
+  </div>
+  <div class="box">
+    <h2>ทดสอบสแกน (ภาพจะถูกบันทึกไว้ด้วย)</h2>
+    <button id="testBtn">ถ่ายแล้วตรวจว่าใช่คนที่ลงทะเบียนไหม</button>
+    <pre id="out">—</pre>
+    <h2>ลงทะเบียนแล้ว (${people.length} คน)</h2>
+    ${list}
+  </div>
+</div>
+<p class="muted">กลับไป <a href="/">หน้า dashboard</a> · ข้อมูล: <a href="/api/face/enrolled">/api/face/enrolled</a></p>
+<script>
+const $ = (id) => document.getElementById(id);
+let stream = null;
+function show(obj) { $('out').textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2); }
+async function send(url, body) {
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: body });
+  let data = { error: 'invalid response' };
+  try { data = await res.json(); } catch (e) { /* ไม่ใช่ JSON */ }
+  return { status: res.status, data: data };
+}
+function grab() {
+  const v = $('v');
+  if (!v.videoWidth) return Promise.resolve(null);
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  return new Promise(function (resolve) { c.toBlob(resolve, 'image/jpeg', 0.92); });
+}
+function currentName() {
+  const n = $('name').value.trim();
+  if (!n) show('ใส่ชื่อก่อนลงทะเบียน');
+  return n;
+}
+$('camBtn').onclick = async function () {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+    $('v').srcObject = stream;
+    $('shotBtn').disabled = false;
+    show('กล้องพร้อม — จัดหน้าให้อยู่กลางภาพ');
+  } catch (e) {
+    show('เปิดกล้องไม่ได้: ' + e.message + ' — ใช้ช่องเลือกไฟล์แทน');
+  }
+};
+$('shotBtn').onclick = async function () {
+  const name = currentName();
+  if (!name) return;
+  const blob = await grab();
+  if (!blob) { show('ยังไม่ได้เปิดกล้อง'); return; }
+  const r = await send('/api/face/enroll?name=' + encodeURIComponent(name), blob);
+  show({ status: r.status, response: r.data });
+  if (r.data && r.data.ok) setTimeout(function () { location.reload(); }, 1200);
+};
+$('testBtn').onclick = async function () {
+  const blob = await grab();
+  if (!blob) { show('เปิดกล้องก่อน'); return; }
+  const r = await send('/api/face/verify', blob);
+  show({ status: r.status, response: r.data });
+};
+$('file').onchange = async function (ev) {
+  const name = currentName();
+  const f = ev.target.files && ev.target.files[0];
+  if (!f || !name) return;
+  const r = await send('/api/face/enroll?name=' + encodeURIComponent(name), f);
+  show({ status: r.status, response: r.data });
+  if (r.data && r.data.ok) setTimeout(function () { location.reload(); }, 1200);
+};
+</script>
 </body></html>`;
 }
 
@@ -351,6 +462,12 @@ const server = http.createServer(async (req, res) => {
       const html = dashboardHtml(summarize(events, todayStr()), events.slice(-30));
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
+    }
+
+    if (req.method === 'GET' && (pathname === '/enroll' || pathname === '/enroll.html')) {
+      const people = enrolledPeople();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(enrollHtml(people, FACE_THRESHOLD));
     }
 
     if (req.method === 'GET' && pathname === '/api/health') {

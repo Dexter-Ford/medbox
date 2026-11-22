@@ -257,4 +257,15 @@ test('GET / แสดง dashboard (HTML ภาษาไทย)', async () => {
   assert.match(res.headers.get('content-type'), /text\/html/);
   const html = await res.text();
   assert.match(html, /กล่องยา/);
+  assert.match(html, /href="\/enroll"/, 'dashboard ต้องมีลิงก์ไปหน้าลงทะเบียนใบหน้า');
+});
+
+test('GET /enroll แสดงหน้าลงทะเบียนใบหน้า (ใช้กล้องในเบราว์เซอร์)', async () => {
+  const res = await fetch(`${BASE}/enroll`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  const html = await res.text();
+  assert.match(html, /ลงทะเบียนใบหน้า/);
+  assert.match(html, /getUserMedia/);
+  assert.match(html, /api\/face\/enroll/);
 });
