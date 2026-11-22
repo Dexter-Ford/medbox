@@ -301,3 +301,99 @@ test('GET /report แสดงหน้ารายงานย้อนหล�
   assert.match(html, /ความสม่ำเสมอ/);
   assert.match(html, /50%/);
 });
+
+test('GET /api/schedule ค่าเริ่มต้น 3 มื้อ (08:00/12:00/18:00)', async () => {
+  const res = await fetch(`${BASE}/api/schedule`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.count, 3);
+  assert.deepEqual(
+    body.schedule.map((d) => `${d.hour}:${d.minute}`),
+    ['8:0', '12:0', '18:0']
+  );
+  assert.equal(body.source, 'default');
+});
+
+test('POST /api/schedule บันทึกตารางใหม่ -> อ่านกลับได้ + เรียงเวลาให้', async () => {
+  const res = await fetch(`${BASE}/api/schedule`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      schedule: [
+        { hour: 20, minute: 30, label: 'Before bed' },
+        { hour: 7, minute: 15, label: '' }, // ไม่มีชื่อ -> ระบบตั้งให้เอง
+      ],
+    }),
+  });
+  assert.equal(res.status, 200);
+  const saved = await res.json();
+  assert.equal(saved.ok, true);
+  assert.equal(saved.count, 2);
+
+  const again = await (await fetch(`${BASE}/api/schedule`)).json();
+  assert.equal(again.source, 'saved');
+  assert.deepEqual(again.schedule.map((d) => `${d.hour}:${d.minute}`), ['7:15', '20:30']);
+  assert.equal(again.schedule[0].label, 'Dose 07:15');
+  assert.equal(again.schedule[1].label, 'Before bed');
+});
+
+test('POST /api/schedule ข้อมูลผิด -> 400 (ว่าง/ชั่วโมงเกิน/นาทีเกิน/ซ้ำ/เกิน 8 มื้อ)', async () => {
+  const bad = [
+    { schedule: [] },
+    { schedule: [{ hour: 25, minute: 0 }] },
+    { schedule: [{ hour: 8, minute: 61 }] },
+    { schedule: [{ hour: 8, minute: 0 }, { hour: 8, minute: 0 }] },
+    { schedule: Array.from({ length: 9 }, (_, i) => ({ hour: i, minute: 0 })) },
+  ];
+  for (const body of bad) {
+    const res = await fetch(`${BASE}/api/schedule`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 400, 'ต้องปฏิเสธ: ' + JSON.stringify(body).slice(0, 70));
+    assert.equal((await res.json()).ok, false);
+  }
+});
+
+test('GET /schedule แสดงหน้าแก้ตารางยา + dashboard มีลิงก์', async () => {
+  const res = await fetch(`${BASE}/schedule`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  const html = await res.text();
+  assert.match(html, /ตารางกินยา/);
+  assert.match(html, /api\/schedule/);
+  assert.match(html, /type="time"/);
+  const dash = await (await fetch(`${BASE}/`)).text();
+  assert.match(dash, /href="\/schedule"/);
+});
+
+test('POST /api/schedule/reset คืนค่าเริ่มต้น 3 มื้อ', async () => {
+  const res = await fetch(`${BASE}/api/schedule/reset`, { method: 'POST' });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).count, 3);
+  const again = await (await fetch(`${BASE}/api/schedule`)).json();
+  assert.equal(again.schedule.length, 3);
+  assert.equal(again.schedule[0].label, 'Morning 08:00');
+});
+
+test('GET /api/report.csv ตอบ CSV (BOM + TOTAL + ADHERENCE)', async () => {
+  const date = todayStr();
+  const res = await fetch(`${BASE}/api/report.csv?from=${date}&to=${date}`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/csv/);
+  assert.match(res.headers.get('content-disposition') || '', /attachment/);
+  const buf = Buffer.from(await res.arrayBuffer());
+  assert.deepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'ต้องมี BOM ให้ Excel อ่านไทยได้');
+  const text = buf.toString('utf8');
+  assert.ok(text.includes('date,taken,missed,snooze,remind,faceFail,irPresent,pillsLeft,events'));
+  assert.match(text, /TOTAL,1,1,/);
+  assert.match(text, /ADHERENCE_%,50/);
+});
+
+test('GET /api/health บอกจำนวนมื้อในตารางยาด้วย', async () => {
+  const body = await (await fetch(`${BASE}/api/health`)).json();
+  assert.equal(body.schedule.count, 3);
+});
+

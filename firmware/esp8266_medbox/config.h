@@ -66,18 +66,31 @@
 #define IR_ENABLED           true
 
 // ===================== ตารางยา =====================
+// ★ แก้ตารางได้ 2 ทาง
+//   1) แก้ DOSE_SCHEDULE_DEFAULT ที่นี่ (ค่าเริ่มต้นในเฟิร์มแวร์)
+//   2) เปิด http://<ไอพีโน้ตบุ๊ก>:3000/schedule แล้วกดบันทึก -> เครื่องดึงไปใช้เอง
+//      (ตอนบูต / ทุก 10 นาที / พิมพ์ "ตาราง" ใน Telegram) ไม่ต้องแฟลชใหม่
+#define DOSE_MAX 8                      // จำนวนมื้อสูงสุดที่รับได้
+#define LABEL_LEN 20                    // ความยาวชื่อมื้อ (รวม \0) — OLED แสดงได้เฉพาะ ASCII
+
 struct DoseSlot {
   uint8_t hour;
   uint8_t minute;
-  const char *label;   // ใช้แสดงบน OLED/Telegram (อังกฤษเพื่อให้แสดงบน OLED ได้)
+  char    label[LABEL_LEN];   // เก็บเป็น array (ไม่ใช่ pointer) เพื่อให้คัดลอกจาก backend ได้
 };
 
-static const DoseSlot DOSE_SCHEDULE[] = {
+static const DoseSlot DOSE_SCHEDULE_DEFAULT[] = {
   { 8,  0, "Morning 08:00" },
-  { 12, 0, "Noon    12:00" },
+  { 12, 0, "Noon 12:00" },
   { 18, 0, "Evening 18:00" },
 };
-static const uint8_t DOSE_COUNT = sizeof(DOSE_SCHEDULE) / sizeof(DoseSlot);
+#define DOSE_DEFAULT_COUNT (sizeof(DOSE_SCHEDULE_DEFAULT) / sizeof(DoseSlot))
+
+// ที่อยู่ดึงตารางยา: เว้นว่าง = ดึงจาก BACKEND_URL ตัวเดียวกัน (ตัด /api/... ออกแล้วต่อ /api/schedule)
+#ifndef SCHEDULE_URL
+#define SCHEDULE_URL ""
+#endif
+#define SCHEDULE_REFRESH_MS (10UL * 60 * 1000)   // ดึงตารางซ้ำทุก 10 นาที
 
 // ===================== ปุ่มกด =====================
 // (ประกาศไว้ใน header เพื่อให้ Arduino สร้าง prototype ของฟังก์ชันที่รับ Btn ได้)

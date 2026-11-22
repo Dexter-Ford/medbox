@@ -27,7 +27,7 @@
 │   ├── serial_reset_cap.py   รีเซ็ตบอร์ด + ดัก serial ลงไฟล์ (stdlib ล้วน ไม่ต้องใช้ pyserial)
 │   └── face_recog.py         ★ รู้จำใบหน้า (OpenCV LBPH): enroll / match / info / selftest
 └── backend/
-    ├── server.js           API เก็บ log + สถิติ + /enroll + /report (dashboard/ลงทะเบียนใบหน้า/รายงาน)
+    ├── server.js           API เก็บ log + สถิติ + /enroll + /report + /schedule (เว็บครบชุด)
     └── test.js             เทสต์ API (node --test backend/test.js)
 ```
 
@@ -306,7 +306,7 @@ python3 scripts/face_recog.py selftest                       # ต้องไ�
 curl --data-binary @ยาย.jpg "http://127.0.0.1:3000/api/face/enroll?name=ยาย"
 python3 scripts/face_recog.py info                           # ดูรายชื่อที่ลงทะเบียนแล้ว
 
-# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (15 เทสต์)
+# 6) เทสต์ backend โดยไม่ต้องมีฮาร์ดแวร์ (22 เทสต์)
 node --test backend/test.js
 ```
 
@@ -351,17 +351,34 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 | สแกนใบหน้าคนอื่น | `match:false, nearest:"obama", confidence:101.2` (> 70) |
 | ภาพที่ไม่มีใบหน้า | `match:false, reason:"ไม่พบใบหน้าในภาพ"` |
 | ภาพเสีย/อ่านไม่ได้ | HTTP 501 `face recognizer unavailable` + เก็บภาพไว้ตรวจ |
-| `node --test backend/test.js` | **ผ่าน 15/15** |
+| `node --test backend/test.js` | **ผ่าน 22/22** |
 
 ### รายงานย้อนหลัง (`/report`)
 
 | Method | Path | ใช้ทำอะไร |
 |--------|------|-----------|
 | GET | `/api/report?from=YYYY-MM-DD&to=YYYY-MM-DD` | สรุปรายวันในช่วงวันที่ + `totals` + `adherence` (กิน ÷ (กิน+ลืม) เป็น %) |
+| GET | `/api/report.csv?from=&to=` | รายงานเดียวกันเป็นไฟล์ CSV (มี BOM ให้ Excel อ่านไทยได้) |
 | GET | `/report` | หน้าเว็บรายงาน: เลือกช่วงวันที่, การ์ดสรุป, ตารางรายวัน + แถบสัดส่วน |
 
 ค่าเริ่มต้นเมื่อไม่ใส่วันที่ = **7 วันล่าสุด** · ถ้ารูปแบบวันที่ผิดตอบ 400 · ช่วงยาวสุด 400 วัน
-หน้า dashboard มีลิงก์ไปทั้ง `/enroll` และ `/report` แล้ว
+หน้า dashboard มีลิงก์ไปทั้ง `/enroll`, `/report` และ `/schedule` แล้ว
+
+### ปรับตารางยาจากเว็บ (`/schedule`) — ไม่ต้องแฟลชใหม่
+
+| Method | Path | ใช้ทำอะไร |
+|--------|------|-----------|
+| GET | `/api/schedule` | อ่านตารางยาที่บันทึกไว้ `{ok, count, schedule:[{hour,minute,label}], source, updatedAt}` |
+| POST | `/api/schedule` | บันทึกตารางใหม่ (body = `{"schedule":[...]}`) — เรียงเวลาให้, กันเวลาซ้ำ, สูงสุด 8 มื้อ |
+| POST | `/api/schedule/reset` | คืนค่าเริ่มต้น 08:00 / 12:00 / 18:00 |
+| GET | `/schedule` | หน้าเว็บแก้ตาราง (เพิ่ม/ลบมื้อ, เวลา, ชื่อมื้อ, ปุ่มคืนค่า, แสดงมื้อถัดไป) |
+
+**กล่องยาดึงตารางเอง 3 จังหวะ** — ตอนบูต, ทุก 10 นาที (`SCHEDULE_REFRESH_MS`), และเมื่อพิมพ์ `ตาราง` ใน Telegram
+ถ้าดึงไม่ได้ (WiFi หลุด/เซิร์ฟเวอร์ปิด) จะใช้ `DOSE_SCHEDULE_DEFAULT` ใน `config.h` ต่อ ไม่ลบตารางเดิมทิ้ง
+
+> ข้อจำกัด: มื้อสูงสุด **8 มื้อ/วัน** · `label` ยาวสุด 19 ตัวอักษร และควรเป็นอักษรอังกฤษ/ตัวเลข
+> เพราะจอ OLED แสดงภาษาไทยไม่ได้ (Telegram/Dashboard แสดงไทยได้ตามปกติ)
+> ที่อยู่ที่ใช้ดึง = `SCHEDULE_URL` ถ้าไม่ได้ตั้ง จะตัด `/api/...` ออกจาก `BACKEND_URL` แล้วต่อ `/api/schedule`
 
 ## โหมดเดโม + คำสั่ง Telegram
 
@@ -381,6 +398,7 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 | `เวลา` / `time` | ตอบเวลาปัจจุบันจาก RTC + เตือนถ้ายังไม่ซิงค์ NTP |
 | `สถานะ` / `status` | สรุปสถานะ, ยาคงเหลือ, สถิติวันนี้, WiFi, IR, โหมดเดโม |
 | `ทดสอบ` / `test` | **เริ่มการเตือนทันที** (ใช้สาธิตโดยไม่ต้องรอถึงเวลา) |
+| `ตาราง` / `schedule` | แสดงตารางยาที่ใช้อยู่ + **ดึงตารางใหม่จากเซิร์ฟเวอร์ทันที** |
 | `ช่วย` / `help` / `เมนู` | แสดงรายการคำสั่งทั้งหมด |
 
 > คำสั่งทั้งหมดถูกกรองด้วย `TELEGRAM_CHAT_ID` — แชทอื่นสั่งงานไม่ได้
@@ -392,7 +410,7 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 - [x] **คอมไพล์ผ่านทั้ง 4 สเก็ตช์** ด้วย `scripts/build_all.sh` (esp8266 ×3 + esp32-cam 1,030,221 B / 32%)
 - [x] แก้ ESP32-CAM ที่คอมไพล์ไม่ผ่าน (ขาด `#include <HTTPClient.h>`) + ย้าย WiFi/URL ไป `config.h`/`secrets.h`
 - [x] แยกค่าลับออกจาก git (`secrets.h` + `.gitignore`) และ `git init` เก็บประวัติงานไว้แล้ว
-- [x] เทสต์ backend อัตโนมัติ **11 เคส** (`node --test backend/test.js`) ผ่านทั้งหมด
+- [x] เทสต์ backend อัตโนมัติ (`node --test backend/test.js`) ผ่านทั้งหมด — ปัจจุบัน **22 เคส**
 - [x] sketch ทดสอบฮาร์ดแวร์ + หาขา I2C อัตโนมัติ (แฟลชจริงแล้ว: I2C/OLED/RTC/WiFi ผ่าน)
 - [x] **แฟลชขึ้นบอร์ดจริงได้แล้ว** (`arduino-cli` ผ่าน `flatpak-spawn --host`) — selftest + medbox ผ่านทั้งคู่
 - [x] **ยืนยัน HX711 บนบอร์ดจริง** (DT=D5/SCK=D6, raw แปรผันตามน้ำหนัก) — เหลือคาลิเบรต
@@ -418,7 +436,10 @@ ESP8266 medbox --GET /verify--> ESP32-CAM (ถ่ายภาพ) --POST JPEG-->
 - [x] `docs/demo.md` สคริปต์สาธิต 10 นาที + แผนสำรอง + Q&A
 - [x] **หน้า `/enroll`** ลงทะเบียน/ทดสอบใบหน้าผ่านเบราว์เซอร์ (เว็บแคม + อัปโหลด/ถ่ายจากมือถือ)
 - [x] **หน้า `/report` + `/api/report`** รายงานย้อนหลังหลายวัน พร้อมค่า "ความสม่ำเสมอ" (adherence)
-- [ ] เว็บแอป UI เต็มรูปแบบ (dashboard ยังอ่านอย่างเดียว — ยังไม่มีหน้าแก้ตารางยา/ดูรายงานย้อนหลัง)
+- [x] **หน้า `/schedule` + `/api/schedule`** แก้ตารางยาจากเว็บ (เครื่องดึงไปใช้เองตอนบูต/ทุก 10 นาที/คำสั่ง `ตาราง`)
+- [x] `/api/report.csv` ดาวน์โหลดรายงานเป็น CSV (มี BOM ให้ Excel อ่านไทยได้)
+- [x] เทสต์ backend อัตโนมัติ **22 เคส** ผ่านทั้งหมด
+- [ ] ตัวเลือกขั้นสูงที่ยังไม่ทำ: หน้าตั้งค่า WiFi จากเว็บ (ตอนนี้ต้องแก้ `config.h`/`secrets.h` แล้วแฟลช)
 
 ## ข้อจำกัดที่ต้องรู้
 

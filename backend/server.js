@@ -11,7 +11,11 @@
  *   GET  /api/events?limit= ดู log ล่าสุด
  *   GET  /api/state?date=   สรุปของวัน (YYYY-MM-DD, ค่าเริ่มต้น = วันนี้)
  *   GET  /api/report?from=&to=  สรุปรายวันหลายวัน + ความสม่ำเสมอ (ค่าเริ่มต้น 7 วันล่าสุด)
+ *   GET  /api/report.csv?from=&to=  รายงานเดียวกันในรูปแบบ CSV (เปิด Excel)
  *   GET  /report            หน้ารายงานย้อนหลัง (เลือกช่วงวันที่ได้)
+ *   GET  /api/schedule      ตารางยาที่บันทึกไว้ (เฟิร์มแวร์ดึงไปใช้เอง) / POST = บันทึกใหม่
+ *   POST /api/schedule/reset คืนตารางยาเป็นค่าเริ่มต้น
+ *   GET  /schedule          หน้าเว็บแก้ตารางยา (ไม่ต้องแฟลชเฟิร์มแวร์ใหม่)
  *   POST /api/face/verify   ESP32-CAM ส่งภาพ JPEG -> ตอบ {match:true|false} (LBPH)
  *   POST /api/face/enroll?name=  ลงทะเบียนใบหน้า (body = ภาพ JPEG ของผู้สูงอายุ)
  *   GET  /api/face/enrolled รายชื่อคนที่ลงทะเบียนไว้
@@ -46,6 +50,16 @@ const FACE_SCRIPT = process.env.FACE_SCRIPT
 const FACE_PYTHON = process.env.FACE_PYTHON || 'python3';
 const FACE_THRESHOLD = Number(process.env.FACE_THRESHOLD || 70);
 const FACE_TIMEOUT_MS = Number(process.env.FACE_TIMEOUT_MS || 20000);
+
+// ตารางยา (เก็บเป็นไฟล์ JSON — เฟิร์มแวร์ดึงไปใช้เองตอนบูต/ทุก 10 นาที)
+const SCHEDULE_FILE = path.join(DATA_DIR, 'schedule.json');
+const DOSE_MAX = 8;          // จำนวนมื้อสูงสุด (ตรงกับ DOSE_MAX ใน config.h)
+const LABEL_MAX = 19;        // label ต้องสั้นพอแสดงบน OLED 128px (ASCII)
+const DEFAULT_SCHEDULE = [
+  { hour: 8, minute: 0, label: 'Morning 08:00' },
+  { hour: 12, minute: 0, label: 'Noon 12:00' },
+  { hour: 18, minute: 0, label: 'Evening 18:00' },
+];
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(FACES_DIR, { recursive: true });
@@ -84,6 +98,84 @@ function todayStr() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+// ---------------------------------------------------------------- ตารางยา
+/** อ่านตารางยาที่บันทึกไว้ (ไม่มีไฟล์ = ใช้ค่าเริ่มต้น) */
+function readSchedule() {
+  let saved = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(SCHEDULE_FILE, 'utf8'));
+  } catch {
+    saved = null;
+  }
+  const list = saved && Array.isArray(saved.schedule) && saved.schedule.length
+    ? saved.schedule
+    : DEFAULT_SCHEDULE;
+  return {
+    schedule: list.map((d) => ({
+      hour: Number(d.hour),
+      minute: Number(d.minute),
+      label: String(d.label || `Dose ${pad2(d.hour)}:${pad2(d.minute)}`),
+    })),
+    source: saved && saved.schedule ? 'saved' : 'default',
+    updatedAt: (saved && saved.updatedAt) || null,
+  };
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+/** ตรวจ/ทำความสะอาดตารางยาที่รับมา -> { ok, schedule } หรือ { ok:false, error } */
+function normalizeSchedule(input) {
+  if (!Array.isArray(input) || input.length === 0) {
+    return { ok: false, error: 'ต้องมีอย่างน้อย 1 มื้อ (สูงสุด ' + DOSE_MAX + ' มื้อ)' };
+  }
+  if (input.length > DOSE_MAX) {
+    return { ok: false, error: `มื้อได้สูงสุด ${DOSE_MAX} มื้อ (ส่งมา ${input.length})` };
+  }
+  const out = [];
+  const seen = new Set();
+  for (const raw of input) {
+    const hour = Number(raw && raw.hour);
+    const minute = Number(raw && raw.minute);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+      return { ok: false, error: 'ชั่วโมงต้องเป็นจำนวนเต็ม 0-23' };
+    }
+    if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+      return { ok: false, error: 'นาทีต้องเป็นจำนวนเต็ม 0-59' };
+    }
+    const key = `${pad2(hour)}:${pad2(minute)}`;
+    if (seen.has(key)) return { ok: false, error: `เวลาซ้ำกัน: ${key}` };
+    seen.add(key);
+    // label: ตัดอักขระควบคุม, จำกัดความยาว (OLED แสดงได้เฉพาะ ASCII)
+    const label =
+      String((raw && raw.label) || '')
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .trim()
+        .slice(0, LABEL_MAX) || `Dose ${key}`;
+    out.push({ hour, minute, label });
+  }
+  out.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  return { ok: true, schedule: out };
+}
+
+function saveSchedule(schedule) {
+  const payload = { schedule, updatedAt: new Date().toISOString() };
+  fs.writeFileSync(SCHEDULE_FILE, JSON.stringify(payload, null, 2) + '\n');
+  return payload;
+}
+
+/** มื้อถัดไปของวันนี้ (ใช้แสดงบนหน้าเว็บ) */
+function nextDose(schedule, now = new Date()) {
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const up = schedule
+    .map((d) => ({ ...d, min: d.hour * 60 + d.minute }))
+    .filter((d) => d.min > nowMin)
+    .sort((a, b) => a.min - b.min)[0];
+  if (!up) return null;
+  return { time: `${pad2(up.hour)}:${pad2(up.minute)}`, label: up.label, inMinutes: up.min - nowMin };
 }
 
 // ---------------------------------------------------------------- รู้จำใบหน้า
@@ -282,7 +374,7 @@ function dashboardHtml(state, recent) {
 <tbody>${rows || '<tr><td colspan="4">ยังไม่มีข้อมูล</td></tr>'}</tbody></table>
 <p class="muted">อัปเดตอัตโนมัติทุก 30 วินาที · API: <a href="/api/state">/api/state</a> ·
 <a href="/api/events?limit=50">/api/events</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a> ·
-<a href="/report">รายงานย้อนหลัง</a></p>
+<a href="/report">รายงานย้อนหลัง</a> · <a href="/schedule">ตารางยา</a></p>
 </body></html>`;
 }
 
@@ -459,7 +551,125 @@ function reportHtml(report) {
   <th>หน้าไม่ผ่าน</th><th>ยาเหลือ</th><th>สัดส่วน (เขียว=กิน / แดง=ลืม)</th></tr></thead>
 <tbody>${rows}</tbody></table>
 <p class="muted">ข้อมูลจาก <a href="/api/report?from=${from}&to=${to}">/api/report</a> ·
-  <a href="/">dashboard วันนี้</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a></p>
+  <a href="/api/report.csv?from=${from}&to=${to}">ดาวน์โหลด CSV</a> ·
+  <a href="/">dashboard วันนี้</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a> · <a href="/schedule">ตารางยา</a></p>
+</body></html>`;
+}
+
+/** CSV ของรายงาน (เปิดใน Excel ได้ — ใส่ BOM ให้ภาษาไทยไม่เพี้ยน) */
+function reportCsv(report) {
+  const head = ['date', 'taken', 'missed', 'snooze', 'remind', 'faceFail', 'irPresent', 'pillsLeft', 'events'];
+  const lines = [head.join(',')];
+  for (const d of report.days) {
+    lines.push([d.date, d.taken, d.missed, d.snooze, d.remind, d.faceFail, d.irPresent, d.pillsLeft ?? '', d.events].join(','));
+  }
+  lines.push(['TOTAL', report.totals.taken, report.totals.missed, report.totals.snooze, report.totals.remind, report.totals.faceFail, report.totals.irPresent, '', report.totals.events].join(','));
+  lines.push(['ADHERENCE_%', report.adherence === null ? '' : report.adherence].join(','));
+  return '\ufeff' + lines.join('\r\n') + '\r\n';
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/**
+ * หน้าปรับตารางยา (บันทึกฝั่งเซิร์ฟเวอร์ -> เฟิร์มแวร์ดึงไปใช้เอง ไม่ต้องแฟลชใหม่)
+ */
+function scheduleHtml(current, next) {
+  const rows = current.schedule
+    .map(
+      (d) => `<tr>
+      <td><input type="time" class="t" value="${pad2(d.hour)}:${pad2(d.minute)}" required></td>
+      <td><input type="text" class="l" maxlength="${LABEL_MAX}" value="${esc(d.label)}" placeholder="ชื่อมื้อ (อังกฤษ/ตัวเลข)"></td>
+      <td><button type="button" class="del" title="ลบมื้อนี้">✕</button></td>
+    </tr>`
+    )
+    .join('');
+
+  return `<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ตารางยา - MedBox</title>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
+  h1{font-size:20px;margin:0 0 14px}
+  .cards{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 18px}
+  .card{background:#1e293b;border-radius:12px;padding:14px 18px;min-width:130px}
+  .card b{display:block;font-size:22px;margin-top:4px}
+  .ok b{color:#4ade80}.warn b{color:#fbbf24}
+  table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:12px;overflow:hidden;font-size:14px;margin:0 0 14px}
+  th,td{padding:8px 12px;text-align:left;border-bottom:1px solid #334155}
+  th{background:#273449;font-weight:600}
+  input,button{padding:8px;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#e2e8f0;font-size:14px}
+  input.t{width:120px}input.l{width:100%;max-width:280px}
+  button{background:#2563eb;border:0;cursor:pointer}
+  button.ghost{background:#334155}
+  button.del{background:#7f1d1d}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 16px}
+  #out{white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:13px;background:#0b1220;border:1px solid #334155;border-radius:10px;padding:10px;margin:14px 0 0;min-height:1.5em}
+  a{color:#60a5fa}.muted{color:#94a3b8;font-size:13px}
+</style></head>
+<body>
+<h1>ตารางกินยา</h1>
+<div class="cards">
+  <div class="card"><span>จำนวนมื้อ/วัน</span><b>${current.schedule.length}</b></div>
+  <div class="card ${next ? 'ok' : 'warn'}"><span>มื้อถัดไป (วันนี้)</span>
+    <b>${next ? next.time + ' · อีก ' + next.inMinutes + ' นาที' : 'ไม่มีแล้ว'}</b></div>
+  <div class="card"><span>แหล่งข้อมูล</span><b>${current.source === 'saved' ? 'บันทึกไว้' : 'ค่าเริ่มต้น'}</b></div>
+  <div class="card"><span>อัปเดตล่าสุด</span><b style="font-size:14px">${current.updatedAt ? esc(current.updatedAt.slice(0, 19).replace('T', ' ')) : '-'}</b></div>
+</div>
+<table><thead><tr><th>เวลา</th><th>ชื่อมื้อ</th><th></th></tr></thead>
+<tbody id="rows">${rows}</tbody></table>
+<div class="row">
+  <button type="button" id="add" class="ghost">+ เพิ่มมื้อ</button>
+  <button type="button" id="save">บันทึกตาราง</button>
+  <button type="button" id="reset" class="ghost">คืนค่าเริ่มต้น</button>
+</div>
+<div id="out">พร้อมแก้ไข — กด "บันทึกตาราง" เพื่อส่งเข้าเครื่อง</div>
+<p class="muted">กล่องยาดึงตารางนี้เอง <b>ตอนบูต</b> และ <b>ทุก 10 นาที</b> (หรือพิมพ์ <code>ตาราง</code> ใน Telegram เพื่อดึงทันที)<br>
+ชื่อมื้อควรเป็นอักษรอังกฤษ/ตัวเลข ไม่เกิน ${LABEL_MAX} ตัว เพราะจอ OLED แสดงภาษาไทยไม่ได้ (Telegram แสดงได้ปกติ)<br>
+API: <a href="/api/schedule">/api/schedule</a> · <a href="/api/report.csv">/api/report.csv</a> ·
+<a href="/">dashboard</a> · <a href="/report">รายงานย้อนหลัง</a> · <a href="/enroll">ลงทะเบียนใบหน้า</a></p>
+<script>
+const $ = (id) => document.getElementById(id);
+const out = (v) => { $('out').textContent = typeof v === 'string' ? v : JSON.stringify(v, null, 2); };
+
+function addRow(t, l) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td><input type="time" class="t" value="' + (t || '09:00') + '"></td>' +
+                 '<td><input type="text" class="l" maxlength="${LABEL_MAX}" value="' + (l || '') + '"></td>' +
+                 '<td><button type="button" class="del">✕</button></td>';
+  $('rows').appendChild(tr);
+}
+$('rows').addEventListener('click', (e) => {
+  if (!e.target.classList.contains('del')) return;
+  if ($('rows').querySelectorAll('tr').length <= 1) { out('ต้องเหลืออย่างน้อย 1 มื้อ'); return; }
+  e.target.closest('tr').remove();
+});
+$('add').onclick = () => addRow('09:00', '');
+$('save').onclick = async () => {
+  const schedule = [];
+  for (const tr of $('rows').querySelectorAll('tr')) {
+    const t = tr.querySelector('.t').value;
+    const label = tr.querySelector('.l').value;
+    if (!/^\d{2}:\d{2}$/.test(t)) { out('เวลายังไม่ครบ: ' + (t || '(ว่าง)')); return; }
+    const parts = t.split(':');
+    schedule.push({ hour: Number(parts[0]), minute: Number(parts[1]), label });
+  }
+  const r = await fetch('/api/schedule', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ schedule })
+  });
+  const data = await r.json();
+  out({ status: r.status, response: data });
+  if (data.ok) setTimeout(() => location.reload(), 900);
+};
+$('reset').onclick = async () => {
+  const r = await fetch('/api/schedule/reset', { method: 'POST' });
+  out({ status: r.status, response: await r.json() });
+  if (r.ok) setTimeout(() => location.reload(), 900);
+};
+</script>
 </body></html>`;
 }
 
@@ -503,6 +713,51 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' });
       }
       return sendJson(res, 200, reportFor(loadEvents(), from, to));
+    }
+
+    // ตารางยา: อ่าน/บันทึก (เฟิร์มแวร์ GET /api/schedule ไปใช้เอง)
+    if (req.method === 'GET' && pathname === '/api/schedule') {
+      const cur = readSchedule();
+      return sendJson(res, 200, { ok: true, count: cur.schedule.length, ...cur });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/schedule') {
+      const raw = await readBody(req, 64 * 1024);
+      let body;
+      try {
+        body = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'invalid json' });
+      }
+      const norm = normalizeSchedule(body && body.schedule);
+      if (!norm.ok) return sendJson(res, 400, { ok: false, error: norm.error });
+      const saved = saveSchedule(norm.schedule);
+      console.log('[schedule] saved', norm.schedule.length, 'มื้อ');
+      return sendJson(res, 200, { ok: true, count: norm.schedule.length, schedule: norm.schedule, updatedAt: saved.updatedAt });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/schedule/reset') {
+      const saved = saveSchedule(DEFAULT_SCHEDULE);
+      console.log('[schedule] reset to default');
+      return sendJson(res, 200, { ok: true, count: DEFAULT_SCHEDULE.length, schedule: DEFAULT_SCHEDULE, updatedAt: saved.updatedAt });
+    }
+
+    // รายงานเป็นไฟล์ CSV (เปิดใน Excel)
+    if (req.method === 'GET' && pathname === '/api/report.csv') {
+      const to = String(parsed.query.to || todayStr());
+      const from = String(
+        parsed.query.from || fmtDate(new Date(Date.now() - 6 * 24 * 60 * 60 * 1000))
+      );
+      if (!parseDate(from) || !parseDate(to)) {
+        return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' });
+      }
+      const csv = reportCsv(reportFor(loadEvents(), from, to));
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="medbox-${from}_${to}.csv"`,
+        'Content-Length': Buffer.byteLength(csv),
+      });
+      return res.end(csv);
     }
 
     if (req.method === 'POST' && pathname === '/api/face/verify') {
@@ -610,12 +865,21 @@ const server = http.createServer(async (req, res) => {
       return res.end(reportHtml(reportFor(loadEvents(), from, to)));
     }
 
+    // หน้าปรับตารางยา (บันทึกฝั่งเซิร์ฟเวอร์ -> เครื่องดึงไปใช้ ไม่ต้องแฟลชใหม่)
+    if (req.method === 'GET' && pathname === '/schedule') {
+      const cur = readSchedule();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(scheduleHtml(cur, nextDose(cur.schedule)));
+    }
+
     if (req.method === 'GET' && pathname === '/api/health') {
       const people = enrolledPeople();
+      const sched = readSchedule();
       return sendJson(res, 200, {
         ok: true,
         port: PORT,
         facesDir: FACES_DIR,
+        schedule: { count: sched.schedule.length, source: sched.source, updatedAt: sched.updatedAt },
         face: {
           recognizer: FACE_VERDICT ? `env:${FACE_VERDICT}` : 'lbph',
           scriptFound: fs.existsSync(FACE_SCRIPT),
@@ -642,6 +906,10 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(
     `  face  : ${FACE_VERDICT ? 'env:' + FACE_VERDICT : 'lbph'} | script ${fs.existsSync(FACE_SCRIPT) ? 'ok' : 'MISSING'} | ` +
       `${people.length} คน (${people.reduce((s, p) => s + p.samples, 0)} รูป) | threshold ${FACE_THRESHOLD}`
+  );
+  const sched = readSchedule();
+  console.log(
+    `  doses : ${sched.schedule.length} มื้อ/วัน (${sched.source}) -> แก้ได้ที่ http://<ip>:${PORT}/schedule`
   );
 });
 

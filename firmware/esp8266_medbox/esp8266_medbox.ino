@@ -35,8 +35,12 @@ enum MedState : uint8_t { ST_IDLE, ST_REMIND, ST_WAIT_RESPONSE, ST_VERIFY_FACE }
 MedState state = ST_IDLE;
 
 // ---------------------------------------------------------------- สถานะยา
-bool     doseDone[DOSE_COUNT];
-bool     doseMissed[DOSE_COUNT];
+// ★ ตารางยาที่ใช้จริง: เริ่มจาก DOSE_SCHEDULE_DEFAULT (config.h) แล้วดึงจาก backend ทับได้
+//   -> แก้ตารางผ่านหน้าเว็บ /schedule ของเซิร์ฟเวอร์ได้ ไม่ต้องแฟลชใหม่
+DoseSlot doseSchedule[DOSE_MAX];
+uint8_t  doseCount = 0;
+bool     doseDone[DOSE_MAX];
+bool     doseMissed[DOSE_MAX];
 int8_t   activeSlot = -1;
 int8_t   snoozeSlot = -1;
 uint32_t snoozeUntilSec = 0;
@@ -153,7 +157,7 @@ void irSilenceAlarm() {
 
   DateTime n = nowTime();
   String msg = "👤 ตรวจพบผู้ใช้อยู่หน้ากล่อง -> ปิดเสียงเตือนชั่วคราว";
-  if (activeSlot >= 0) msg += String("\nมื้อยา: ") + DOSE_SCHEDULE[activeSlot].label;
+  if (activeSlot >= 0) msg += String("\nมื้อยา: ") + doseSchedule[activeSlot].label;
   msg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute());
   msg += "\nกดปุ่ม \"รับยา\" เมื่อกินยาแล้ว";
   tgSend(msg);
@@ -286,6 +290,15 @@ String statusText() {
   s += "\nIR: " + String(irSilenced ? "ปิดเสียงอยู่ (มีคนหน้าเครื่อง)"
                                    : (IR_ENABLED ? "พร้อม" : "ปิดใช้"));
   s += "\nโหมดเดโม: " + String(DEMO_MODE ? "เปิด" : "ปิด");
+  uint16_t nowMin = minutesOfDay(t);
+  for (uint8_t i = 0; i < doseCount; i++) {
+    uint16_t slotMin = (uint16_t)doseSchedule[i].hour * 60 + doseSchedule[i].minute;
+    if (!doseDone[i] && !doseMissed[i] && slotMin >= nowMin) {
+      s += "\nมื้อถัดไป: " + two(doseSchedule[i].hour) + ":" + two(doseSchedule[i].minute) +
+           " (" + String(doseSchedule[i].label) + ")";
+      break;
+    }
+  }
   return s;
 }
 
@@ -295,7 +308,127 @@ String helpText() {
          "• snooze / เลื่อน — เลื่อนเตือน " + String(SNOOZE_MINUTES) + " นาที\n" +
          "• เวลา / time — ดูเวลากล่องยา\n" +
          "• สถานะ / status — สรุปยาคงเหลือ + สถิติวันนี้\n" +
+         "• ตาราง / schedule — ดูตารางยา + ดึงตารางใหม่จากเซิร์ฟเวอร์\n" +
          "• ทดสอบ / test — เริ่มเตือนทันที (ใช้สาธิต)";
+}
+
+// ---------------------------------------------------------------- ตารางยาจาก backend
+void printSchedule() {
+  for (uint8_t i = 0; i < doseCount; i++) {
+    Serial.printf("[SCHED]   %u) %02u:%02u  %s\n", i,
+                  doseSchedule[i].hour, doseSchedule[i].minute, doseSchedule[i].label);
+  }
+}
+
+/** ใช้ตารางเริ่มต้นที่ฝังในเฟิร์มแวร์ (กรณีไม่มี WiFi/เซิร์ฟเวอร์) */
+void applyDefaultSchedule() {
+  uint8_t n = (uint8_t)DOSE_DEFAULT_COUNT;
+  if (n > DOSE_MAX) n = DOSE_MAX;
+  for (uint8_t i = 0; i < n; i++) {
+    doseSchedule[i] = DOSE_SCHEDULE_DEFAULT[i];
+    doseDone[i] = false;
+    doseMissed[i] = false;
+  }
+  doseCount = n;
+  Serial.printf("[SCHED] ใช้ตารางในเครื่อง %u มื้อ\n", doseCount);
+  printSchedule();
+}
+
+/** ที่อยู่ดึงตาราง: SCHEDULE_URL ถ้าตั้งไว้ ไม่งั้นตัด /api/... ออกจาก BACKEND_URL */
+String scheduleUrl() {
+  if (strlen(SCHEDULE_URL) > 0) return String(SCHEDULE_URL);
+  String b = String(BACKEND_URL);
+  if (b.length() == 0) return String();
+  int i = b.indexOf("/api/");
+  if (i > 0) b = b.substring(0, i);
+  return b + "/api/schedule";
+}
+
+/** ดึงตารางยาจากเซิร์ฟเวอร์ (200 + JSON ถูกต้องเท่านั้นถึงจะทับตารางเดิม) */
+bool fetchSchedule(bool verbose) {
+  if (!wifiOk) {
+    if (verbose) Serial.println("[SCHED] offline -> ใช้ตารางในเครื่อง");
+    return false;
+  }
+  String u = scheduleUrl();
+  if (u.length() == 0) {
+    if (verbose) Serial.println("[SCHED] ยังไม่ได้ตั้ง BACKEND_URL/SCHEDULE_URL");
+    return false;
+  }
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(5000);
+  if (!http.begin(client, u)) {
+    Serial.println("[SCHED] begin() ไม่สำเร็จ");
+    return false;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    Serial.printf("[SCHED] GET %s -> %d\n", u.c_str(), code);
+    return false;
+  }
+  String body = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) {
+    Serial.println("[SCHED] JSON เพี้ยน -> คงตารางเดิม");
+    return false;
+  }
+  JsonArray arr = doc["schedule"].as<JsonArray>();
+  if (arr.isNull() || arr.size() == 0) {
+    Serial.println("[SCHED] ไม่มีรายการ -> คงตารางเดิม");
+    return false;
+  }
+
+  uint8_t n = 0;
+  for (JsonObject d : arr) {
+    if (n >= DOSE_MAX) break;
+    int h = d["hour"] | -1;
+    int m = d["minute"] | -1;
+    if (h < 0 || h > 23 || m < 0 || m > 59) continue;   // ข้ามรายการที่ผิดรูป
+    doseSchedule[n].hour   = (uint8_t)h;
+    doseSchedule[n].minute = (uint8_t)m;
+    strncpy(doseSchedule[n].label, (const char *)(d["label"] | "Dose"), LABEL_LEN - 1);
+    doseSchedule[n].label[LABEL_LEN - 1] = '\0';
+    n++;
+  }
+  if (n == 0) {
+    Serial.println("[SCHED] รายการที่ได้ใช้ไม่ได้เลย -> คงตารางเดิม");
+    return false;
+  }
+
+  doseCount = n;
+  for (uint8_t i = 0; i < doseCount; i++) { doseDone[i] = false; doseMissed[i] = false; }
+  Serial.printf("[SCHED] ดึงจากเซิร์ฟเวอร์สำเร็จ %u มื้อ\n", doseCount);
+  printSchedule();
+  if (verbose) logEvent("schedule_sync", String("ดึงตารางยาจากเซิร์ฟเวอร์ ") + doseCount + " มื้อ");
+  return true;
+}
+
+/** ข้อความตารางยาสำหรับ Telegram (มี ✅/❌ ของวันนี้ด้วย) */
+String scheduleText() {
+  String s = "🗓 ตารางยาที่ใช้อยู่ (" + String(doseCount) + " มื้อ/วัน)\n";
+  for (uint8_t i = 0; i < doseCount; i++) {
+    s += "• " + two(doseSchedule[i].hour) + ":" + two(doseSchedule[i].minute) + " — " +
+         String(doseSchedule[i].label);
+    if (doseDone[i])        s += "  ✅ กินแล้ว";
+    else if (doseMissed[i]) s += "  ❌ ข้ามมื้อ";
+    s += "\n";
+  }
+  s += "แก้ตารางได้ที่ http://<ไอพีเซิร์ฟเวอร์>/schedule";
+  return s;
+}
+
+uint32_t lastScheduleSyncMs = 0;
+
+/** ดึงตารางซ้ำเป็นระยะ (ไม่บล็อกงานหลัก) */
+void scheduleTick() {
+  if (millis() - lastScheduleSyncMs < SCHEDULE_REFRESH_MS) return;
+  lastScheduleSyncMs = millis();
+  fetchSchedule(false);
 }
 
 void tgPoll() {
@@ -351,6 +484,10 @@ void tgPoll() {
       }
     } else if (text.indexOf("สถานะ") >= 0 || text.indexOf("status") >= 0) {
       tgSend(statusText());
+    } else if (text.indexOf("ตาราง") >= 0 || text.indexOf("schedule") >= 0) {
+      bool got = fetchSchedule(true);
+      tgSend(String(got ? "🔄 ดึงตารางใหม่จากเซิร์ฟเวอร์แล้ว\n\n"
+                        : "ℹ️ ใช้ตารางที่อยู่ในเครื่อง (ดึงจากเซิร์ฟเวอร์ไม่ได้)\n\n") + scheduleText());
     } else if (text.indexOf("ช่วย") >= 0 || text.indexOf("help") >= 0 || text.indexOf("เมนู") >= 0) {
       tgSend(helpText());
     }
@@ -413,7 +550,7 @@ void updateDisplay() {
 
   oled.setCursor(0, 44);
   if (activeSlot >= 0) {
-    oled.printf("Dose: %s", DOSE_SCHEDULE[activeSlot].label);
+    oled.printf("Dose: %s", doseSchedule[activeSlot].label);
   } else if (snoozeSlot >= 0) {
     DateTime s((uint32_t)snoozeUntilSec);
     oled.printf("Snooze -> %02d:%02d", s.hour(), s.minute());
@@ -439,7 +576,7 @@ void startReminder(int8_t slot) {
   remindStartedMs = millis();
   state = ST_REMIND;
   buzzer(true);
-  Serial.printf("[REMIND] มื้อ %s\n", DOSE_SCHEDULE[slot].label);
+  Serial.printf("[REMIND] มื้อ %s\n", doseSchedule[slot].label);
 }
 
 void handleRemind() {
@@ -450,7 +587,7 @@ void handleRemind() {
 
   if (lastRemindMs == 0) {
     DateTime n = nowTime();
-    String msg = String("💊 ถึงเวลากินยา: ") + DOSE_SCHEDULE[activeSlot].label;
+    String msg = String("💊 ถึงเวลากินยา: ") + doseSchedule[activeSlot].label;
     msg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute());
     msg += "\nกดปุ่ม \"รับยา\" เมื่อกินแล้ว หรือ \"Snooze\" เพื่อเลื่อน 15 นาที";
     msg += "\nหรือพิมพ์ 'รับยา' / 'snooze' ในแชทนี้";
@@ -467,7 +604,7 @@ void handleResponse() {
     // เตือนซ้ำทุก 3 นาที (เฉพาะตอนยังไม่ปิดเสียงด้วย IR)
     if (millis() - lastRemindMs >= REPEAT_REMIND_MS) {
       DateTime n = nowTime();
-      String msg = String("⏰ เตือนซ้ำ: ยังไม่ได้กินยา ") + DOSE_SCHEDULE[activeSlot].label;
+      String msg = String("⏰ เตือนซ้ำ: ยังไม่ได้กินยา ") + doseSchedule[activeSlot].label;
       msg += " (" + two(n.hour()) + ":" + two(n.minute()) + ")";
       tgSend(msg);
       logEvent("remind_again", msg);
@@ -508,7 +645,7 @@ void handleSnoozePressed() {
   snoozeSlot = activeSlot;
   snoozeUntilSec = n.unixtime() + (uint32_t)SNOOZE_MINUTES * 60;
   snoozeToday++;
-  String msg = String("😴 เลื่อนแจ้งเตือน ") + DOSE_SCHEDULE[activeSlot].label +
+  String msg = String("😴 เลื่อนแจ้งเตือน ") + doseSchedule[activeSlot].label +
                " ไปอีก " + String(SNOOZE_MINUTES) + " นาที";
   tgSend(msg);
   logEvent("snooze", msg);
@@ -579,7 +716,7 @@ void markTaken(bool viaFace) {
   if (pillsRemaining > 0) pillsRemaining--;
 
   String msg = String("✅ บันทึกการกินยาแล้ว: ") +
-               (activeSlot >= 0 ? String(DOSE_SCHEDULE[activeSlot].label) : String("-"));
+               (activeSlot >= 0 ? String(doseSchedule[activeSlot].label) : String("-"));
   msg += " เวลา " + two(n.hour()) + ":" + two(n.minute());
   if (viaFace) msg += " (ยืนยันใบหน้าผ่าน)";
   msg += "\nยาเหลือ " + String(pillsRemaining) + " เม็ด";
@@ -602,7 +739,7 @@ void markMissed() {
   if (pillsRemaining > 0) pillsRemaining--;
 
   String msg = String("❌ ลืมกินยา: ") +
-               (activeSlot >= 0 ? String(DOSE_SCHEDULE[activeSlot].label) : String("-"));
+               (activeSlot >= 0 ? String(doseSchedule[activeSlot].label) : String("-"));
   msg += "\nระบบปิดเสียงเตือนอัตโนมัติแล้ว และตัดยาออก 1 เม็ด";
   tgSend(msg);
   logEvent("missed", msg);
@@ -667,7 +804,7 @@ void rolloverIfNeeded(const DateTime &n) {
   int32_t k = dayKeyOf(n);
   if (k == todayKey) return;
   todayKey = k;
-  for (uint8_t i = 0; i < DOSE_COUNT; i++) { doseDone[i] = false; doseMissed[i] = false; }
+  for (uint8_t i = 0; i < doseCount; i++) { doseDone[i] = false; doseMissed[i] = false; }
   takenToday = 0; missedToday = 0; snoozeToday = 0;
   summarySent = false;
   lowStockWarned = false;
@@ -677,9 +814,9 @@ void rolloverIfNeeded(const DateTime &n) {
 
 void checkSchedule(const DateTime &n) {
   uint16_t nowMin = minutesOfDay(n);
-  for (uint8_t i = 0; i < DOSE_COUNT; i++) {
+  for (uint8_t i = 0; i < doseCount; i++) {
     if (doseDone[i] || doseMissed[i]) continue;
-    uint16_t slotMin = (uint16_t)DOSE_SCHEDULE[i].hour * 60 + DOSE_SCHEDULE[i].minute;
+    uint16_t slotMin = (uint16_t)doseSchedule[i].hour * 60 + doseSchedule[i].minute;
     if (nowMin >= slotMin && nowMin < slotMin + DOSE_WINDOW_MIN) {
       startReminder((int8_t)i);
       return;
@@ -849,6 +986,10 @@ void setup() {
                   t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second());
   }
 
+  // --- ตารางยา: เริ่มด้วยค่าในเครื่องก่อน แล้วดึงจากเซิร์ฟเวอร์ทับถ้าออนไลน์ ---
+  applyDefaultSchedule();
+  if (wifiOk) fetchSchedule(false);
+
   // --- เริ่มต้นสถานะวันนี้ ---
   DateTime n = nowTime();
   rolloverIfNeeded(n);
@@ -888,6 +1029,9 @@ void loop() {
 
     // ซิงค์ NTP ซ้ำเป็นระยะ เพื่อให้ RTC ไม่เพี้ยน (ถ่านใหม่แล้วต้องแม่น) — ไม่บล็อก
     ntpResyncTick();
+
+    // ดึงตารางยาจากเซิร์ฟเวอร์ซ้ำทุก 10 นาที (แก้ตารางจากเว็บแล้วไม่ต้องแฟลชใหม่)
+    if (wifiOk) scheduleTick();
 
     switch (state) {
       case ST_IDLE:
