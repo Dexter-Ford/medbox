@@ -89,7 +89,7 @@
                                      //   false = พฤติกรรมเดิม: ถอยมือ 5 วิ แล้วกลับมาเตือน (ดู IR_REARM_MS)
 #define IR_LATCH_MAX_MS      (5UL * 60 * 1000UL)  // กันลืม: เงียบค้างเกิน 5 นาทีโดยไม่มีใครกดรับยา -> เตือนกลับมา
                                      //   ตั้ง 0 = เงียบไปจนครบ RESPONSE_TIMEOUT_MS (15 นาที) แล้วขึ้น "ลืมกินยา"
-#define IR_STUCK_MS          120000UL // อ่าน "มีคน" ค้างเกิน 2 นาที (ตอนไม่มีการเตือน) = เซนเซอร์ผิดปกติ -> ปิดใช้ IR
+#define IR_STUCK_MS          30000UL  // อ่าน "มีคน" ค้างเกิน 30 วิ (ตอนไม่มีการเตือน) = เซนเซอร์ผิดปกติ -> ปิดใช้ IR
 #define IR_ENABLED           true
 
 // ===================== ตารางยา =====================
@@ -173,9 +173,40 @@ struct Btn {
                                      //     เห็น `[BUZZ] OFF -> D8=HIGH` = firmware สั่งเงียบจริง (ปิดตอนส่งงานได้)
 #define LED_BLINK_MS         400
 
+// ===================== TLS / Security =====================
+// ใส่ Root CA สำหรับ api.telegram.org และ backend ของคุณ
+// สร้างได้จาก: openssl s_client -showcerts -connect api.telegram.org:443 </dev/null 2>/dev/null | openssl x509 -outform PEM
+#ifndef TELEGRAM_ROOT_CA
+#define TELEGRAM_ROOT_CA ""  // ใส่ใน secrets.h (PEM format, multiple certs OK)
+#endif
+#ifndef BACKEND_ROOT_CA
+#define BACKEND_ROOT_CA ""   // ใส่ใน secrets.h สำหรับ backend HTTPS
+#endif
+#define TLS_VERIFY_ENABLED   true  // true = verify cert, false = setInsecure() (dev only)
+
+// ===================== Message Queue (async HTTP) =====================
+#define MSG_QUEUE_SIZE       8       // จำนวนข้อความคิวได้สูงสุด
+#define MSG_MAX_LEN          512     // ความยาวข้อความสูงสุด (รวม JSON overhead)
+
+// ===================== LittleFS Rate Limiting =====================
+#define LOCAL_LOG_MIN_INTERVAL_MS 2000  // หน่วงเขียน event ซ้ำประเภทเดียวกัน (ms)
+
 // ===================== ตัวเลือกขั้นสูง =====================
 #define DEEP_SLEEP_ENABLED   false   // true = ประหยัดไฟสุด แต่ปุ่มจะไม่ทำงานตอนหลับ
+                                     // ★ ข้อจำกัด: Deep Sleep ต้องใช้ GPIO16 (D0) เชื่อม RST เพื่อตื่น
+                                     //   แต่ PIN_BTN_TAKEN ก็ใช้ D0 -> **ชนกัน ไม่สามารถเปิดพร้อมกันได้**
+                                     //   ถ้าต้องการ Deep Sleep: ย้าย PIN_BTN_TAKEN ไปขาอื่น (เช่น D3/D4/D5/D6/D7/D8)
+                                     //   และต่อ D0→RST เอง (D3=GPIO0 ใช้ได้ แต่ต้องระวัง boot mode)
 #define ENABLE_BATTERY_CHECK false   // true = ต้องมี divider ที่ A0
 #define BATTERY_ADC_PIN      A0
 #define BATTERY_LOW_VOLT     3.40f
 #define BATTERY_DIVIDER      2.0f    // 100k/100k -> 2.0
+
+// Compile-time guard: กันเปิด Deep Sleep พร้อมใช้ D0 เป็นปุ่ม
+#if DEEP_SLEEP_ENABLED && (PIN_BTN_TAKEN == 16 || PIN_BTN_TAKEN == D0)
+#error "DEEP_SLEEP_ENABLED ต้องการ GPIO16 (D0) สำหรับตื่น -> ชนกับ PIN_BTN_TAKEN  กรุณาย้ายปุ่มรับยาไปขาอื่น หรือปิด DEEP_SLEEP_ENABLED"
+#endif
+
+// ===================== Compile-time Constants =====================
+#define SCALE_SAMPLES        3       // จำนวนอ่านค่า load cell ต่อครั้ง
+#define IR_REPEAT_SILENCE_MS 60000UL // กันเหนียว: ปิดเสียงซ้ำทุก 1 นาทีถ้าค้างหน้ากล่อง

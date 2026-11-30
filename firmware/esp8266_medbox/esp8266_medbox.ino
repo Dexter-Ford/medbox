@@ -19,7 +19,33 @@
 #include <HX711.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <LittleFS.h>
 #include "config.h"
+
+// ---------------------------------------------------------------- Message Queue (async HTTP)
+struct QueuedMessage {
+  char payload[MSG_MAX_LEN];
+  bool inUse = false;
+  uint8_t type = 0;  // 0=Telegram, 1=Backend event, 2=Local log sync
+};
+
+static QueuedMessage msgQueue[MSG_QUEUE_SIZE];
+static uint8_t msgQueueHead = 0, msgQueueTail = 0, msgQueueCount = 0;
+
+// ---------------------------------------------------------------- TLS Certificates
+#if TLS_VERIFY_ENABLED
+static const char *telegramRootCA = TELEGRAM_ROOT_CA;
+static const char *backendRootCA  = BACKEND_ROOT_CA;
+#endif
+
+// ---------------------------------------------------------------- Local Log Rate Limiting
+static uint32_t lastLocalLogMs[16] = {0};  // per event type (rough hash)
+static const char *localLogTypes[] = {
+  "boot", "remind", "remind_again", "taken", "taken_button", "missed",
+  "snooze", "face_fail", "face_mismatch", "low_stock", "low_battery",
+  "daily_summary", "time_invalid", "time_fixed", "ir_present", "ir_absent",
+  "ir_stuck", "ir_ok", "ir_recal", "ir_latch_timeout", "schedule_sync"
+};
 
 // ---------------------------------------------------------------- อุปกรณ์
 RTC_DS3231 rtc;
@@ -59,16 +85,120 @@ bool     batteryWarned = false;
 bool     wifiOk = false;
 uint32_t lastOledMs = 0, lastTgPollMs = 0, lastCheckMs = 0;
 long     tgLastUpdate = 0;
+bool     timeValid = false;   // true เมื่อเวลาถูกต้องแล้ว (RTC valid หรือ NTP synced)
 
 // ---------------------------------------------------------------- util
 String two(int v) { return (v < 10) ? ("0" + String(v)) : String(v); }
 
+// snprintf helper for fixed buffers
+inline void fmt2(char *buf, size_t len, int v) {
+  snprintf(buf, len, "%02d", v);
+}
+
 bool rtcTimeValid(const DateTime &d) { return d.year() >= RTC_MIN_YEAR; }
+
+bool ntpTimeValid() { return time(nullptr) >= 1700000000UL; }  // epoch >= 2024-01-01
+
+// อัปเดต flag timeValid (เรียกใน loop หลัง ntpTick)
+void updateTimeValidity() {
+  if (rtcOk && rtcTimeValid(rtc.now())) {
+    timeValid = true;
+  } else if (ntpTimeValid()) {
+    timeValid = true;
+  } else {
+    timeValid = false;
+  }
+}
+
+// ---------------------------------------------------------------- Message Queue (async HTTP)
+bool msgQueuePush(const char *payload, uint8_t type) {
+  if (msgQueueCount >= MSG_QUEUE_SIZE) return false;  // queue full
+  QueuedMessage &slot = msgQueue[msgQueueTail];
+  strncpy(slot.payload, payload, MSG_MAX_LEN - 1);
+  slot.payload[MSG_MAX_LEN - 1] = '\0';
+  slot.type = type;
+  slot.inUse = true;
+  msgQueueTail = (msgQueueTail + 1) % MSG_QUEUE_SIZE;
+  msgQueueCount++;
+  return true;
+}
+
+bool msgQueuePop(QueuedMessage &out) {
+  if (msgQueueCount == 0) return false;
+  out = msgQueue[msgQueueHead];
+  msgQueue[msgQueueHead].inUse = false;
+  msgQueueHead = (msgQueueHead + 1) % MSG_QUEUE_SIZE;
+  msgQueueCount--;
+  return true;
+}
+
+// ประมวลผลคิวข้อความ (เรียกใน loop 1 วิ) - non-blocking
+void msgQueueTick() {
+  if (msgQueueCount == 0) return;
+  if (!wifiOk) return;  // รอ WiFi
+
+  QueuedMessage msg;
+  if (!msgQueuePop(msg)) return;
+
+  WiFiClientSecure client;
+#if TLS_VERIFY_ENABLED
+  if (msg.type == 0 && strlen(telegramRootCA) > 0) {
+    X509List *cert = new X509List(telegramRootCA);
+    client.setTrustAnchors(cert);
+  } else if (msg.type == 1 && strlen(backendRootCA) > 0) {
+    X509List *cert = new X509List(backendRootCA);
+    client.setTrustAnchors(cert);
+  } else {
+    client.setInsecure();  // fallback
+  }
+#else
+  client.setInsecure();
+#endif
+  client.setBufferSizes(512, 512);
+
+  HTTPClient http;
+  http.setTimeout(8000);
+
+  char url[160];
+  if (msg.type == 0) {  // Telegram
+    snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", TELEGRAM_BOT_TOKEN);
+  } else if (msg.type == 1) {  // Backend event
+    snprintf(url, sizeof(url), "%s", BACKEND_URL);
+  } else {  // Local log sync
+    String backendBase = String(BACKEND_URL);
+    int apiPos = backendBase.indexOf("/api/");
+    if (apiPos > 0) backendBase = backendBase.substring(0, apiPos);
+    snprintf(url, sizeof(url), "%s/api/local-logs", backendBase.c_str());
+  }
+
+  if (!http.begin(client, url)) {
+    Serial.printf("[MSG] HTTP begin failed for type %u\n", msg.type);
+    return;
+  }
+  http.addHeader("Content-Type", "application/json");
+
+  int code = http.POST(msg.payload);
+  Serial.printf("[MSG] type=%u POST -> %d\n", msg.type, code);
+  http.end();
+
+  // ถ้าส่ง backend สำเร็จ และมี local log ค้าง -> ลอง sync
+  if (msg.type == 1 && (code == 200 || code == 201)) {
+    File f = LittleFS.open("/local_events.jsonl", "r");
+    if (f) { f.close(); syncLocalEventsToBackend(); }
+  }
+}
+
+// Hash ชนิด event เป็น index 0-15 สำหรับ rate limiting
+uint8_t eventTypeHash(const char *type) {
+  uint32_t h = 0;
+  while (*type) h = h * 31 + *type++;
+  return h % 16;
+}
 
 DateTime nowTime() {
   if (rtcOk) {
     DateTime r = rtc.now();
-    if (rtcTimeValid(r)) return r;      // RTC เพิ่งเปลี่ยนถ่าน/ยังไม่ตั้ง -> ใช้ NTP แทน
+    if (rtcTimeValid(r)) return r;
   }
   time_t t = time(nullptr);
   return DateTime((uint32_t)(t + TZ_OFFSET_SEC));
@@ -166,7 +296,11 @@ void irCalibrateBaseline() {
   irBaseline = s[20];
   Serial.printf("[IR] baseline A0 = %d (min=%d max=%d)\n", irBaseline, s[0], s[40]);
   // ★ ค่า 1024 = OUT อยู่ที่ระดับ 3.3V (ไม่มีคน) = ปกติของโมดูลนี้ (ไม่ใช่ความผิดพลาด)
-  if (irBaseline < 40) {
+  // ★ ค่า 10-20 = ขาลอย (ไม่มีสัญญาณเข้า) = ตรวจสาย OUT->A0
+  if (irBaseline >= 10 && irBaseline <= 30) {
+    Serial.println(F("[IR] !! baseline ~10-20 = ขา A0 ลอย (ไม่มีสัญญาณเข้า) — ตรวจสาย OUT->A0 / GND / VCC"));
+    irBaseline = -1;  // ไม่ใช้ baseline นี้ รอการต่อสายจริง
+  } else if (irBaseline < 40) {
     Serial.println(F("[IR] !! baseline ต่ำผิดปกติ (~0) — OUT อาจถูกดึงลง GND หรือยังไม่ได้ต่อสาย"));
     Serial.println(F("[IR]    ตรวจสาย OUT->A0 / GND / VCC แล้วหมุน trimpot ให้ LED ติดตอนเอามือบัง"));
   } else if (irBaseline >= 1000) {
@@ -307,7 +441,7 @@ void handleIr() {
     if (irLowSinceMs == 0) irLowSinceMs = millis();
     else if (millis() - irLowSinceMs >= IR_STUCK_MS) {
       // ก่อนปิด IR ลองวัด baseline ใหม่ก่อน (อาจมีของวางบังหน้าเซนเซอร์ตอนบูต ทำให้ baseline เพี้ยน)
-      if (IR_ANALOG_AUTO_BASELINE && irRecalCount < 2) {
+      if (IR_ANALOG_AUTO_BASELINE && irRecalCount < 5) {
         irRecalCount++;
         int old = irBaseline;
         irLowSinceMs = 0;
@@ -382,30 +516,28 @@ void handleIr() {
 
 // ---------------------------------------------------------------- Telegram (Bot API ตรง)
 bool tgEnabled() {
-  return strlen(TELEGRAM_BOT_TOKEN) > 10 && strlen(TELEGRAM_CHAT_ID) > 0 && wifiOk;
+  return strlen(TELEGRAM_BOT_TOKEN) > 10 && strlen(TELEGRAM_CHAT_ID) > 0;
 }
 
-void tgSend(const String &text) {
-  if (!tgEnabled()) { Serial.println("[TG] ปิดอยู่ (ไม่ตั้ง token/chat id หรือ WiFi หลุด)"); return; }
-  WiFiClientSecure client;
-  client.setInsecure();       // ใช้งานจริงควรใช้ setTrustAnchors()
-  client.setBufferSizes(512, 512);
-
-  HTTPClient http;
-  http.setTimeout(8000);
-  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/sendMessage";
-  if (!http.begin(client, url)) { Serial.println("[TG] begin failed"); return; }
-  http.addHeader("Content-Type", "application/json");
-
+void tgSend(const char *text) {
+  if (!tgEnabled()) { Serial.println("[TG] ปิดอยู่ (ไม่ตั้ง token/chat id)"); return; }
   JsonDocument doc;
   doc["chat_id"] = TELEGRAM_CHAT_ID;
   doc["text"] = text;
-  String payload;
-  serializeJson(doc, payload);
+  char payload[MSG_MAX_LEN];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+  if (len == 0 || len >= sizeof(payload)) {
+    Serial.println("[TG] payload too large");
+    return;
+  }
+  if (!msgQueuePush(payload, 0)) {
+    Serial.println("[TG] queue full, dropping message");
+  }
+}
 
-  int code = http.POST(payload);
-  Serial.printf("[TG] sendMessage -> %d\n", code);
-  http.end();
+// Overload for String
+void tgSend(const String &text) {
+  tgSend(text.c_str());
 }
 
 // ---------------------------------------------------------------- คำสั่ง Telegram (ขาเข้า)
@@ -640,17 +772,68 @@ void tgPoll() {
 }
 
 // ---------------------------------------------------------------- backend REST
+
+// เขียน log เข้า LittleFS เมื่อออฟไลน์ (คงอยู่ได้หลายบูต) — มี rate limiting
+void appendLocalLog(const char *type, const char *detail, uint16_t pills) {
+  // Rate limiting: กันเขียน event ชนิดเดียวกันบ่อยเกินไป
+  uint8_t idx = eventTypeHash(type);
+  uint32_t now = millis();
+  if (now - lastLocalLogMs[idx] < LOCAL_LOG_MIN_INTERVAL_MS) return;
+  lastLocalLogMs[idx] = now;
+
+  DateTime n = nowTime();
+  char ts[25];
+  snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d",
+           n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second());
+
+  File f = LittleFS.open("/local_events.jsonl", "a");
+  if (!f) {
+    Serial.println("[FS] open local_events.jsonl failed");
+    return;
+  }
+  // JSON line: {"device":"...","type":"...","detail":"...","pills":N,"time":"...","epoch":...}
+  f.print("{\"device\":\"");
+  f.print(WIFI_HOSTNAME);
+  f.print("\",\"type\":\"");
+  f.print(type);
+  f.print("\",\"detail\":\"");
+  f.print(detail);
+  f.print("\",\"pills\":");
+  f.print(pills);
+  f.print(",\"time\":\"");
+  f.print(ts);
+  f.print("\",\"epoch\":");
+  f.print(n.unixtime());
+  f.println("}");
+  f.close();
+}
+
+// อ่าน local events (สำหรับ sync กลับ backend หรือ API)
+void readLocalEvents(JsonArray &arr) {
+  File f = LittleFS.open("/local_events.jsonl", "r");
+  if (!f) return;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) continue;
+    JsonDocument doc;
+    if (!deserializeJson(doc, line)) {
+      arr.add(doc);
+    }
+  }
+  f.close();
+}
+
+// ล้าง local events หลัง sync สำเร็จ
+void clearLocalEvents() {
+  LittleFS.remove("/local_events.jsonl");
+}
+
 void logEvent(const char *type, const String &detail) {
   DateTime n = nowTime();
   Serial.printf("[EVENT] %s | %s | pills=%u\n", type, detail.c_str(), pillsRemaining);
-  if (strlen(BACKEND_URL) == 0 || !wifiOk) return;
 
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(4000);
-  if (!http.begin(client, String(BACKEND_URL))) return;
-  http.addHeader("Content-Type", "application/json");
-
+  // สร้าง JSON payload สำหรับ backend (ใช้ static buffer)
   JsonDocument doc;
   doc["device"] = WIFI_HOSTNAME;
   doc["type"]   = type;
@@ -662,11 +845,74 @@ void logEvent(const char *type, const String &detail) {
   doc["time"]  = ts;
   doc["epoch"] = n.unixtime();
 
-  String payload;
-  serializeJson(doc, payload);
-  int code = http.POST(payload);
-  Serial.printf("[API] POST -> %d\n", code);
-  http.end();
+  char payload[MSG_MAX_LEN];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+  if (len == 0 || len >= sizeof(payload)) {
+    Serial.println("[EVENT] payload too large");
+    return;
+  }
+
+  // ถ้ามี BACKEND_URL -> คิวส่งไป backend (async)
+  if (strlen(BACKEND_URL) > 0) {
+    if (wifiOk) {
+      if (!msgQueuePush(payload, 1)) {
+        Serial.println("[EVENT] queue full, falling back to local log");
+        appendLocalLog(type, detail.c_str(), pillsRemaining);
+      }
+    } else {
+      // ออฟไลน์ -> เขียน local log พร้อม rate limiting
+      appendLocalLog(type, detail.c_str(), pillsRemaining);
+    }
+  } else {
+    // ไม่ตั้งค่า URL -> เขียน local log
+    appendLocalLog(type, detail.c_str(), pillsRemaining);
+  }
+}
+
+// พยายาม sync local events กลับ backend (เรียกเมื่อกลับมาออนไลน์) — ใช้ message queue
+void syncLocalEventsToBackend() {
+  if (strlen(BACKEND_URL) == 0 || !wifiOk) return;
+  File f = LittleFS.open("/local_events.jsonl", "r");
+  if (!f) return;
+
+  // อ่านทั้งไฟล์เก็บไว้ก่อน (กันไฟล์หายระหว่างส่ง)
+  String allLines;
+  while (f.available()) {
+    allLines += f.readStringUntil('\n') + "\n";
+  }
+  f.close();
+
+  if (allLines.length() == 0) return;
+
+  // แปลงเป็น JSON array
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  int pos = 0;
+  while (true) {
+    int nl = allLines.indexOf('\n', pos);
+    if (nl < 0) break;
+    String line = allLines.substring(pos, nl);
+    pos = nl + 1;
+    line.trim();
+    if (line.length() == 0) continue;
+    JsonDocument evtDoc;
+    if (!deserializeJson(evtDoc, line)) {
+      arr.add(evtDoc);
+    }
+  }
+
+  // Serialize to payload
+  char payload[MSG_MAX_LEN];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+  if (len == 0 || len >= sizeof(payload)) {
+    Serial.println("[FS] sync payload too large");
+    return;
+  }
+
+  // Queue for async send (type 2 = local log sync)
+  if (!msgQueuePush(payload, 2)) {
+    Serial.println("[FS] sync queue full, will retry later");
+  }
 }
 
 // ---------------------------------------------------------------- จอ OLED
@@ -715,6 +961,10 @@ void updateDisplay() {
 
 // ---------------------------------------------------------------- เริ่มเตือน
 void startReminder(int8_t slot) {
+  if (slot < 0 || slot >= doseCount) {
+    Serial.printf("[REMIND] invalid slot %d (doseCount=%d)\n", slot, doseCount);
+    return;
+  }
   activeSlot = slot;
   faceTries = 0;
   lastRemindMs = 0;
@@ -732,10 +982,14 @@ void handleRemind() {
 
   if (lastRemindMs == 0) {
     DateTime n = nowTime();
-    String msg = String("💊 ถึงเวลากินยา: ") + doseSchedule[activeSlot].label;
-    msg += "\nเวลา " + two(n.hour()) + ":" + two(n.minute());
-    msg += "\nกดปุ่ม \"รับยา\" เมื่อกินแล้ว หรือ \"Snooze\" เพื่อเลื่อน 15 นาที";
-    msg += "\nหรือพิมพ์ 'รับยา' / 'snooze' ในแชทนี้";
+    char msg[256];
+    char timeBuf[6];
+    fmt2(timeBuf, sizeof(timeBuf), n.hour());
+    char timeBuf2[6];
+    fmt2(timeBuf2, sizeof(timeBuf2), n.minute());
+    snprintf(msg, sizeof(msg),
+      "💊 ถึงเวลากินยา: %s\nเวลา %s:%s\nกดปุ่ม \"รับยา\" เมื่อกินแล้ว หรือ \"Snooze\" เพื่อเลื่อน %d นาที\nหรือพิมพ์ 'รับยา' / 'snooze' ในแชทนี้",
+      doseSchedule[activeSlot].label, timeBuf, timeBuf2, SNOOZE_MINUTES);
     tgSend(msg);
     logEvent("remind", msg);
     lastRemindMs = millis();
@@ -749,8 +1003,14 @@ void handleResponse() {
     // เตือนซ้ำทุก 3 นาที (เฉพาะตอนยังไม่ปิดเสียงด้วย IR)
     if (millis() - lastRemindMs >= REPEAT_REMIND_MS) {
       DateTime n = nowTime();
-      String msg = String("⏰ เตือนซ้ำ: ยังไม่ได้กินยา ") + doseSchedule[activeSlot].label;
-      msg += " (" + two(n.hour()) + ":" + two(n.minute()) + ")";
+      char msg[128];
+      char timeBuf[6];
+      fmt2(timeBuf, sizeof(timeBuf), n.hour());
+      char timeBuf2[6];
+      fmt2(timeBuf2, sizeof(timeBuf2), n.minute());
+      snprintf(msg, sizeof(msg),
+        "⏰ เตือนซ้ำ: ยังไม่ได้กินยา %s (%s:%s)",
+        doseSchedule[activeSlot].label, timeBuf, timeBuf2);
       tgSend(msg);
       logEvent("remind_again", msg);
       lastRemindMs = millis();
@@ -784,14 +1044,16 @@ void handleTakenPressed() {
 
 void handleSnoozePressed() {
   if (state != ST_WAIT_RESPONSE && state != ST_VERIFY_FACE) return;
+  if (activeSlot < 0 || activeSlot >= doseCount) return;
   buzzer(false);
   digitalWrite(PIN_LED, LOW);
   DateTime n = nowTime();
   snoozeSlot = activeSlot;
   snoozeUntilSec = n.unixtime() + (uint32_t)SNOOZE_MINUTES * 60;
   snoozeToday++;
-  String msg = String("😴 เลื่อนแจ้งเตือน ") + doseSchedule[activeSlot].label +
-               " ไปอีก " + String(SNOOZE_MINUTES) + " นาที";
+  char msg[128];
+  snprintf(msg, sizeof(msg),
+    "😴 เลื่อนแจ้งเตือน %s ไปอีก %d นาที", doseSchedule[activeSlot].label, SNOOZE_MINUTES);
   tgSend(msg);
   logEvent("snooze", msg);
   activeSlot = -1;
@@ -837,8 +1099,9 @@ void handleFaceVerify() {
   }
   faceTries++;
   if (faceTries >= MAX_FACE_TRIES) {
-    String msg = String("⚠️ ยืนยันใบหน้าไม่สำเร็จ ") + String(MAX_FACE_TRIES) +
-                 " ครั้ง ผู้สูงอายุอาจต้องได้รับการช่วยเหลือ";
+    char msg[128];
+    snprintf(msg, sizeof(msg),
+      "⚠️ ยืนยันใบหน้าไม่สำเร็จ %d ครั้ง ผู้สูงอายุอาจต้องได้รับการช่วยเหลือ", MAX_FACE_TRIES);
     tgSend(msg);
     logEvent("face_fail", msg);
     faceTries = 0;
@@ -847,7 +1110,9 @@ void handleFaceVerify() {
     state = ST_WAIT_RESPONSE;
   } else {
     tgSend("❌ ใบหน้าไม่ตรง กรุณาลองใหม่");
-    logEvent("face_mismatch", "ใบหน้าไม่ตรง ลองใหม่ครั้งที่ " + String(faceTries));
+    char msg[64];
+    snprintf(msg, sizeof(msg), "ใบหน้าไม่ตรง ลองใหม่ครั้งที่ %d", faceTries);
+    logEvent("face_mismatch", msg);
   }
   updateDisplay();
 }
@@ -861,11 +1126,17 @@ void markTaken(bool viaFace) {
   takenToday++;
   if (pillsRemaining > 0) pillsRemaining--;
 
-  String msg = String("✅ บันทึกการกินยาแล้ว: ") +
-               (activeSlot >= 0 ? String(doseSchedule[activeSlot].label) : String("-"));
-  msg += " เวลา " + two(n.hour()) + ":" + two(n.minute());
-  if (viaFace) msg += " (ยืนยันใบหน้าผ่าน)";
-  msg += "\nยาเหลือ " + String(pillsRemaining) + " เม็ด";
+  char msg[160];
+  char timeBuf[6];
+  fmt2(timeBuf, sizeof(timeBuf), n.hour());
+  char timeBuf2[6];
+  fmt2(timeBuf2, sizeof(timeBuf2), n.minute());
+  snprintf(msg, sizeof(msg),
+    "✅ บันทึกการกินยาแล้ว: %s เวลา %s:%s%s\nยาเหลือ %u เม็ด",
+    (activeSlot >= 0 ? doseSchedule[activeSlot].label : "-"),
+    timeBuf, timeBuf2,
+    viaFace ? " (ยืนยันใบหน้าผ่าน)" : "",
+    pillsRemaining);
   tgSend(msg);
   logEvent("taken", msg);
 
@@ -885,9 +1156,10 @@ void markMissed() {
   missedToday++;
   if (pillsRemaining > 0) pillsRemaining--;
 
-  String msg = String("❌ ลืมกินยา: ") +
-               (activeSlot >= 0 ? String(doseSchedule[activeSlot].label) : String("-"));
-  msg += "\nระบบปิดเสียงเตือนอัตโนมัติแล้ว และตัดยาออก 1 เม็ด";
+  char msg[160];
+  snprintf(msg, sizeof(msg),
+    "❌ ลืมกินยา: %s\nระบบปิดเสียงเตือนอัตโนมัติแล้ว และตัดยาออก 1 เม็ด",
+    (activeSlot >= 0 ? doseSchedule[activeSlot].label : "-"));
   tgSend(msg);
   logEvent("missed", msg);
 
@@ -977,7 +1249,7 @@ void checkSnooze(const DateTime &n) {
   if (n.unixtime() < snoozeUntilSec) return;
   int8_t s = snoozeSlot;
   snoozeSlot = -1;
-  startReminder(s);
+  if (s >= 0 && s < doseCount) startReminder(s);
 }
 
 // ---------------------------------------------------------------- WiFi / เวลา
@@ -1004,44 +1276,44 @@ void connectWifi() {
 }
 
 uint32_t lastNtpSyncMs = 0;
+bool     ntpInitialSyncDone = false;   // flag: ซิงค์ครั้งแรกเสร็จแล้ว
 
-// ---------------------------------------------------------------- เวลา: NTP -> RTC
+// ---------------------------------------------------------------- เวลา: NTP -> RTC (Non-blocking)
 // RTC เก็บ "เวลาท้องถิ่น" (UTC+7) เพื่อให้ nowTime() ใช้ง่าย
-void syncTimeFromNtp() {
+// เรียกใน setup() เพื่อเริ่ม SNTP แล้วใน loop() จะรอให้ ready เอง (ไม่บล็อก)
+void ntpBegin() {
   if (!wifiOk) return;
-  static bool sntpStarted = false;
-  if (!sntpStarted) { configTime(0, 0, NTP_SERVER1, NTP_SERVER2); sntpStarted = true; }
-
-  time_t now = time(nullptr);
-  uint32_t t0 = millis();
-  while (now < 1700000000UL && millis() - t0 < 15000) {
-    delay(250);
-    now = time(nullptr);
-  }
-  lastNtpSyncMs = millis();
-  if (now < 1700000000UL) {
-    Serial.println("[TIME] NTP ไม่สำเร็จ -> ใช้เวลาจาก RTC");
-    return;
-  }
-  DateTime local((uint32_t)now + TZ_OFFSET_SEC);
-  Serial.printf("[TIME] NTP OK -> %04d-%02d-%02d %02d:%02d:%02d (UTC+7)\n",
-                local.year(), local.month(), local.day(),
-                local.hour(), local.minute(), local.second());
-  if (rtcOk) {
-    rtc.adjust(local);   // เขียนลง DS3231 + ล้าง OSF ให้เรียบร้อย
-    Serial.println("[TIME] เขียนเวลาลง RTC (DS3231) แล้ว");
-  }
+  configTime(0, 0, NTP_SERVER1, NTP_SERVER2);
+  Serial.println("[TIME] SNTP started (non-blocking)");
 }
 
-// ซิงค์ซ้ำแบบไม่บล็อก (เรียกทุกวินาทีจาก loop) — ไม่ทำให้เสียง/ปุ่มค้าง
-void ntpResyncTick() {
+// เรียกใน loop() ทุกครั้ง: ถ้า NTP ready + ยังไม่เคย sync -> sync ครั้งแรก
+// หลังจากนั้น ntpResyncTick() จะจัดการ sync ซ้ำทุก NTP_RESYNC_MS
+void ntpTick() {
   if (!wifiOk) return;
   time_t t = time(nullptr);
-  bool haveNtp = (t >= 1700000000UL);
-  if (!haveNtp) return;                       // SNTP ยังไม่มา ปล่อยให้รอบ boot จัดการ
+  bool haveNtp = (t >= 1700000000UL);   // epoch >= 2024-01-01
+  if (!haveNtp) return;                 // SNTP ยังไม่ ready
 
   uint32_t nowMs = millis();
-  bool due    = (lastNtpSyncMs == 0) || (nowMs - lastNtpSyncMs >= NTP_RESYNC_MS);
+
+  // --- Initial sync (ครั้งแรกหลังบูต) ---
+  if (!ntpInitialSyncDone) {
+    DateTime local((uint32_t)t + TZ_OFFSET_SEC);
+    Serial.printf("[TIME] NTP OK -> %04d-%02d-%02d %02d:%02d:%02d (UTC+7)\n",
+                  local.year(), local.month(), local.day(),
+                  local.hour(), local.minute(), local.second());
+    if (rtcOk) {
+      rtc.adjust(local);
+      Serial.println("[TIME] เขียนเวลาลง RTC (DS3231) แล้ว");
+    }
+    lastNtpSyncMs = nowMs;
+    ntpInitialSyncDone = true;
+    return;
+  }
+
+  // --- Periodic resync (เหมือนเดิม) ---
+  bool due    = (nowMs - lastNtpSyncMs >= NTP_RESYNC_MS);
   bool rtcBad = (rtcOk && !rtcTimeValid(rtc.now()));
   if (!due && !rtcBad) return;
 
@@ -1115,9 +1387,16 @@ void setup() {
     Serial.println("[HX711] ไม่พร้อม - ข้ามการชั่งน้ำหนัก");
   }
 
+  // --- LittleFS (local log fallback) ---
+  if (LittleFS.begin()) {
+    Serial.println("[FS] LittleFS OK");
+  } else {
+    Serial.println("[FS] LittleFS mount failed - local log disabled");
+  }
+
   // --- เครือข่าย + เวลา ---
   connectWifi();
-  syncTimeFromNtp();
+  ntpBegin();   // เริ่ม SNTP แบบ non-blocking (sync จริงจะเกิดใน loop)
 
   // --- ตรวจว่าเวลาที่จะใช้จริงถูกต้อง (กรณีเปลี่ยนถ่าน RTC ใหม่ / ยังไม่เคยตั้ง) ---
   DateTime t = nowTime();
@@ -1176,11 +1455,23 @@ void loop() {
     DateTime n = nowTime();
     rolloverIfNeeded(n);
 
+    bool wifiWasOk = wifiOk;
     wifiOk = (WiFi.status() == WL_CONNECTED);
+
+    // WiFi reconnected -> sync local events to backend
+    if (wifiOk && !wifiWasOk) {
+      Serial.println("[WiFi] reconnected -> syncing local events");
+      syncLocalEventsToBackend();
+    }
+
     updatePillsFromScale();
 
-    // ซิงค์ NTP ซ้ำเป็นระยะ เพื่อให้ RTC ไม่เพี้ยน (ถ่านใหม่แล้วต้องแม่น) — ไม่บล็อก
-    ntpResyncTick();
+    // ซิงค์ NTP (ครั้งแรก + ซ้ำเป็นระยะ) แบบ non-blocking
+    ntpTick();
+    updateTimeValidity();
+
+    // ประมวลผลคิวข้อความ HTTP (async, non-blocking)
+    msgQueueTick();
 
     // ดึงตารางยาจากเซิร์ฟเวอร์ซ้ำทุก 10 นาที (แก้ตารางจากเว็บแล้วไม่ต้องแฟลชใหม่)
     if (wifiOk) scheduleTick();
@@ -1188,8 +1479,9 @@ void loop() {
     switch (state) {
       case ST_IDLE:
         if (snoozeSlot >= 0) checkSnooze(n);
-        if (state == ST_IDLE) checkSchedule(n);
-        if (state == ST_IDLE) {
+        // ตรวจตารางยาเฉพาะตอนเวลาถูกต้องแล้ว (กัน trigger ผิดเวลา)
+        if (state == ST_IDLE && timeValid) checkSchedule(n);
+        if (state == ST_IDLE && timeValid) {
           checkBattery();
           checkLowStock();
           if (n.hour() == DAILY_SUMMARY_HOUR && n.minute() == 0 && !summarySent) dailySummary();

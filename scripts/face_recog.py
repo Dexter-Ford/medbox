@@ -28,9 +28,13 @@ import json
 import os
 import re
 import sys
+import pickle
 
 FACE_SIZE = (100, 100)
 DEFAULT_THRESHOLD = 70.0   # ระยะ LBPH ที่ยอมรับว่าคนเดียวกัน (ยิ่งน้อยยิ่งเข้ม; ปรับด้วย --threshold / env FACE_THRESHOLD)
+
+# Cache file for trained LBPH model
+CACHE_FILE = 'lbph_model.pkl'
 
 
 def emit(obj, code=0):
@@ -89,6 +93,58 @@ def list_samples(directory):
             if f.lower().endswith(('.pgm', '.jpg', '.jpeg', '.png'))]
 
 
+def get_enrolled_mtime(datadir):
+    """Get the latest modification time of enrolled faces directory."""
+    base = os.path.join(datadir, 'enrolled')
+    if not os.path.isdir(base):
+        return 0
+    latest = 0
+    for root, dirs, files in os.walk(base):
+        for f in files:
+            try:
+                mtime = os.path.getmtime(os.path.join(root, f))
+                if mtime > latest:
+                    latest = mtime
+            except OSError:
+                pass
+    return latest
+
+
+def load_cached_model(datadir):
+    """Load cached LBPH model if it's up to date."""
+    cache_path = os.path.join(datadir, CACHE_FILE)
+    enrolled_mtime = get_enrolled_mtime(datadir)
+
+    if not os.path.exists(cache_path):
+        return None, None, None, 0
+
+    try:
+        with open(cache_path, 'rb') as f:
+            cache = pickle.load(f)
+        # Check if cache is still valid (enrolled dir hasn't changed)
+        if cache.get('mtime', 0) >= enrolled_mtime:
+            return cache.get('recognizer'), cache.get('labels'), cache.get('names'), enrolled_mtime
+    except Exception:
+        pass
+    return None, None, None, 0
+
+
+def save_cached_model(datadir, recognizer, labels, names, mtime):
+    """Save trained LBPH model to cache."""
+    cache_path = os.path.join(datadir, CACHE_FILE)
+    try:
+        cache = {
+            'recognizer': recognizer,
+            'labels': labels,
+            'names': names,
+            'mtime': mtime
+        }
+        with open(cache_path, 'wb') as f:
+            pickle.dump(cache, f)
+    except Exception:
+        pass  # Cache is optional, ignore errors
+
+
 def do_enroll(cv2, datadir, name, image_path):
     name = safe_name(name)
     if not name:
@@ -108,6 +164,15 @@ def do_enroll(cv2, datadir, name, image_path):
     index = len(list_samples(person_dir)) + 1
     saved = os.path.join(person_dir, '%03d.pgm' % index)
     cv2.imwrite(saved, crop)
+
+    # Invalidate cache after successful enrollment
+    cache_path = os.path.join(datadir, CACHE_FILE)
+    try:
+        if os.path.exists(cache_path):
+            os.remove(cache_path)
+    except Exception:
+        pass
+
     emit({'ok': True, 'name': name, 'saved': os.path.basename(saved),
           'samples': len(list_samples(person_dir)), 'facesInImage': len(faces)})
 
@@ -147,13 +212,26 @@ def do_match(cv2, np, datadir, image_path, threshold):
         emit({'ok': True, 'match': False, 'reason': 'ไม่พบใบหน้าในภาพ',
               'faces': 0, 'threshold': threshold})
 
-    images, labels, names = load_training(cv2, np, datadir)
-    if not images:
-        emit({'ok': True, 'match': False, 'reason': 'ยังไม่ได้ลงทะเบียนใบหน้า',
-              'faces': len(faces), 'enrolled': 0, 'threshold': threshold})
+    # Try to load cached model first
+    recognizer, labels, names, mtime = load_cached_model(datadir)
 
-    recognizer = cv2.face.LBPHFaceRecognizer_create(radius=1, neighbors=8, grid_x=8, grid_y=8)
-    recognizer.train(images, labels)
+    if recognizer is None:
+        # Cache miss - train new model
+        images, labels, names = load_training(cv2, np, datadir)
+        if not images:
+            emit({'ok': True, 'match': False, 'reason': 'ยังไม่ได้ลงทะเบียนใบหน้า',
+                  'faces': len(faces), 'enrolled': 0, 'threshold': threshold})
+
+        recognizer = cv2.face.LBPHFaceRecognizer_create(radius=1, neighbors=8, grid_x=8, grid_y=8)
+        recognizer.train(images, labels)
+
+        # Save to cache
+        save_cached_model(datadir, recognizer, labels, names, mtime)
+    else:
+        # Cache hit - verify we have names
+        if not names:
+            emit({'ok': True, 'match': False, 'reason': 'ยังไม่ได้ลงทะเบียนใบหน้า',
+                  'faces': len(faces), 'enrolled': 0, 'threshold': threshold})
 
     best_label, best_dist = -1, float('inf')
     for box in faces:
@@ -214,9 +292,36 @@ def do_selftest(cv2, np):
           'labelB': int(label_b), 'distB': round(float(dist_b), 1)})
 
 
+def print_help():
+    print("""face_recog.py — ตัวรู้จำใบหน้า LBPH (OpenCV)
+Usage: python3 face_recog.py <command> [options]
+
+Commands:
+  enroll <name> <image.jpg>    ลงทะเบียนใบหน้า (crop + save PGM)
+  match  <image.jpg>           ตรวจสอบใบหน้าตรงกับที่ลงทะเบียนหรือไม่
+  info                           แสดงรายชื่อที่ลงทะเบียนไว้
+  selftest                      ทดสอบท่อ LBPH (ไม่ต้องมีภาพจริง)
+
+Options:
+  --dir <path>        โฟลเดอร์ข้อมูล (default: ../backend/data/faces)
+  --threshold <num>   เกณฑ์ LBPH distance (default: 70, ยิ่งน้อยยิ่งเข้ม)
+  --help, -h          แสดงคำอธิบายนี้
+
+Examples:
+  python3 face_recog.py enroll "ยายสมศรี" face.jpg
+  python3 face_recog.py match face.jpg --threshold 65
+  python3 face_recog.py info --dir /custom/path
+  python3 face_recog.py selftest
+""")
+
+
 def main(argv):
-    if not argv:
-        emit({'ok': False, 'error': 'usage: face_recog.py enroll|match|info|selftest'}, 2)
+    if not argv or '--help' in argv or '-h' in argv:
+        print_help()
+        if not argv:
+            sys.exit(2)
+        else:
+            sys.exit(0)
 
     datadir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            '..', 'backend', 'data', 'faces')
@@ -231,10 +336,16 @@ def main(argv):
         elif arg == '--threshold' and i + 1 < len(argv):
             threshold = float(argv[i + 1])
             i += 2
+        elif arg == '--help' or arg == '-h':
+            print_help()
+            sys.exit(0)
         else:
             positional.append(arg)
             i += 1
     datadir = os.path.abspath(datadir)
+
+    if not positional:
+        emit({'ok': False, 'error': 'usage: face_recog.py enroll|match|info|selftest'}, 2)
 
     mode = positional[0]
     if mode == 'selftest':

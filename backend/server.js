@@ -29,7 +29,8 @@
 'use strict';
 
 const http = require('http');
-const fs = require('fs');
+const fs = require('fs').promises;
+const fssync = require('fs');  // for sync operations where needed
 const path = require('path');
 const url = require('url');
 const { execFile } = require('child_process');
@@ -49,7 +50,7 @@ const FACE_SCRIPT = process.env.FACE_SCRIPT
   : path.join(__dirname, '..', 'scripts', 'face_recog.py');
 const FACE_PYTHON = process.env.FACE_PYTHON || 'python3';
 const FACE_THRESHOLD = Number(process.env.FACE_THRESHOLD || 70);
-const FACE_TIMEOUT_MS = Number(process.env.FACE_TIMEOUT_MS || 20000);
+const FACE_TIMEOUT_MS = Number(process.env.FACE_TIMEOUT_MS || 10000);  // reduced from 20s
 
 // ตารางยา (เก็บเป็นไฟล์ JSON — เฟิร์มแวร์ดึงไปใช้เองตอนบูต/ทุก 10 นาที)
 const SCHEDULE_FILE = path.join(DATA_DIR, 'schedule.json');
@@ -61,9 +62,26 @@ const DEFAULT_SCHEDULE = [
   { hour: 18, minute: 0, label: 'Evening 18:00' },
 ];
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(FACES_DIR, { recursive: true });
-fs.mkdirSync(FACE_ENROLL_DIR, { recursive: true });
+// CORS: restrict to known origins in production
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
+
+// LBPH Model Cache
+let lbphCache = { recognizer: null, labels: null, names: null, mtime: 0 };
+
+// Log rotation settings
+const MAX_EVENT_LINES = 10000;
+const ROTATE_CHECK_INTERVAL = 100;  // check every N events
+
+let eventWriteCount = 0;
+
+async function ensureDirs() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.mkdir(FACES_DIR, { recursive: true });
+  await fs.mkdir(FACE_ENROLL_DIR, { recursive: true });
+}
+
+// Initialize directories
+(async () => { await ensureDirs(); })();
 
 // ---------------------------------------------------------------- helpers
 function readBody(req, limitBytes = 4 * 1024 * 1024) {
@@ -84,13 +102,22 @@ function readBody(req, limitBytes = 4 * 1024 * 1024) {
   });
 }
 
-function sendJson(res, code, obj) {
+function sendJson(res, code, obj, reqOrigin) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, {
+  let origin = '*';
+  if (reqOrigin && (ALLOWED_ORIGINS.includes('*') || ALLOWED_ORIGINS.includes(reqOrigin))) {
+    origin = reqOrigin;
+  }
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
     'Content-Length': Buffer.byteLength(body),
-  });
+  };
+  if (origin) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+  res.writeHead(code, headers);
   res.end(body);
 }
 
@@ -102,10 +129,11 @@ function todayStr() {
 
 // ---------------------------------------------------------------- ตารางยา
 /** อ่านตารางยาที่บันทึกไว้ (ไม่มีไฟล์ = ใช้ค่าเริ่มต้น) */
-function readSchedule() {
+async function readSchedule() {
   let saved = null;
   try {
-    saved = JSON.parse(fs.readFileSync(SCHEDULE_FILE, 'utf8'));
+    const data = await fs.readFile(SCHEDULE_FILE, 'utf8');
+    saved = JSON.parse(data);
   } catch {
     saved = null;
   }
@@ -161,9 +189,9 @@ function normalizeSchedule(input) {
   return { ok: true, schedule: out };
 }
 
-function saveSchedule(schedule) {
+async function saveSchedule(schedule) {
   const payload = { schedule, updatedAt: new Date().toISOString() };
-  fs.writeFileSync(SCHEDULE_FILE, JSON.stringify(payload, null, 2) + '\n');
+  await fs.writeFile(SCHEDULE_FILE, JSON.stringify(payload, null, 2) + '\n');
   return payload;
 }
 
@@ -205,35 +233,60 @@ function runRecognizer(args) {
 }
 
 /** รายชื่อคนที่ลงทะเบียนไว้ (อ่านจากโฟลเดอร์ enrolled) */
-function enrolledPeople() {
-  if (!fs.existsSync(FACE_ENROLL_DIR)) return [];
-  const exts = ['.pgm', '.jpg', '.jpeg', '.png'];
-  return fs
-    .readdirSync(FACE_ENROLL_DIR, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
-    .map((d) => ({
-      name: d.name,
-      samples: fs
-        .readdirSync(path.join(FACE_ENROLL_DIR, d.name))
-        .filter((f) => exts.includes(path.extname(f).toLowerCase())).length,
-    }))
-    .filter((p) => p.samples > 0);
+async function enrolledPeople() {
+  try {
+    const entries = await fs.readdir(FACE_ENROLL_DIR, { withFileTypes: true });
+    const exts = ['.pgm', '.jpg', '.jpeg', '.png'];
+    const people = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const personDir = path.join(FACE_ENROLL_DIR, entry.name);
+      const files = await fs.readdir(personDir);
+      const samples = files.filter((f) => exts.includes(path.extname(f).toLowerCase())).length;
+      if (samples > 0) {
+        people.push({ name: entry.name, samples });
+      }
+    }
+    return people;
+  } catch {
+    return [];
+  }
 }
 
-function loadEvents() {
-  if (!fs.existsSync(EVENTS_FILE)) return [];
-  return fs
-    .readFileSync(EVENTS_FILE, 'utf8')
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
+async function loadEvents() {
+  try {
+    const data = await fs.readFile(EVENTS_FILE, 'utf8');
+    return data
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+// Log rotation: keep only last MAX_EVENT_LINES
+async function rotateEventsIfNeeded() {
+  eventWriteCount++;
+  if (eventWriteCount % ROTATE_CHECK_INTERVAL !== 0) return;
+  try {
+    const data = await fs.readFile(EVENTS_FILE, 'utf8');
+    const lines = data.split('\n').filter(Boolean);
+    if (lines.length > MAX_EVENT_LINES) {
+      const keep = lines.slice(-MAX_EVENT_LINES);
+      await fs.writeFile(EVENTS_FILE, keep.join('\n') + '\n');
+      console.log(`[events] rotated: kept last ${MAX_EVENT_LINES} lines`);
+    }
+  } catch {
+    // file doesn't exist or other error, ignore
+  }
 }
 
 function summarize(events, date) {
@@ -494,10 +547,11 @@ $('file').onchange = async function (ev) {
  */
 function reportHtml(report) {
   const { from, to, days, totals, adherence } = report;
-  const maxDose = Math.max(1, ...days.map((d) => d.taken + d.missed));
+  const dayArray = Array.isArray(days) ? days : [];
+  const maxDose = Math.max(1, ...dayArray.map((d) => (d.taken || 0) + (d.missed || 0)));
 
-  const rows = days.length
-    ? days
+  const rows = dayArray.length
+    ? dayArray
         .map((d) => {
           const okPct = Math.round((d.taken / maxDose) * 100);
           const badPct = Math.round((d.missed / maxDose) * 100);
@@ -677,6 +731,7 @@ $('reset').onclick = async () => {
 const server = http.createServer(async (req, res) => {
   const parsed = url.parse(req.url, true);
   const pathname = parsed.pathname;
+  const reqOrigin = req.headers.origin || '';
 
   try {
     if (req.method === 'POST' && pathname === '/api/events') {
@@ -685,22 +740,25 @@ const server = http.createServer(async (req, res) => {
       try {
         evt = JSON.parse(raw.toString('utf8'));
       } catch {
-        return sendJson(res, 400, { error: 'invalid json' });
+        return sendJson(res, 400, { error: 'invalid json' }, reqOrigin);
       }
       evt.receivedAt = new Date().toISOString();
-      fs.appendFileSync(EVENTS_FILE, JSON.stringify(evt) + '\n');
+      await fs.appendFile(EVENTS_FILE, JSON.stringify(evt) + '\n');
+      await rotateEventsIfNeeded();
       console.log('[event]', evt.type, evt.detail || '');
-      return sendJson(res, 201, { ok: true });
+      return sendJson(res, 201, { ok: true }, reqOrigin);
     }
 
     if (req.method === 'GET' && pathname === '/api/events') {
       const limit = Math.min(Number(parsed.query.limit) || 100, 1000);
-      return sendJson(res, 200, loadEvents().slice(-limit));
+      const events = await loadEvents();
+      return sendJson(res, 200, events.slice(-limit), reqOrigin);
     }
 
     if (req.method === 'GET' && pathname === '/api/state') {
       const date = parsed.query.date || todayStr();
-      return sendJson(res, 200, summarize(loadEvents(), date));
+      const events = await loadEvents();
+      return sendJson(res, 200, summarize(events, date), reqOrigin);
     }
 
     // สรุปรายวันหลายวัน: /api/report?from=2026-11-16&to=2026-11-22 (ค่าเริ่มต้น = 7 วันล่าสุด)
@@ -710,15 +768,16 @@ const server = http.createServer(async (req, res) => {
         parsed.query.from || fmtDate(new Date(Date.now() - 6 * 24 * 60 * 60 * 1000))
       );
       if (!parseDate(from) || !parseDate(to)) {
-        return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' });
+        return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' }, reqOrigin);
       }
-      return sendJson(res, 200, reportFor(loadEvents(), from, to));
+      const events = await loadEvents();
+      return sendJson(res, 200, reportFor(events, from, to), reqOrigin);
     }
 
     // ตารางยา: อ่าน/บันทึก (เฟิร์มแวร์ GET /api/schedule ไปใช้เอง)
     if (req.method === 'GET' && pathname === '/api/schedule') {
-      const cur = readSchedule();
-      return sendJson(res, 200, { ok: true, count: cur.schedule.length, ...cur });
+      const cur = await readSchedule();
+      return sendJson(res, 200, { ok: true, count: cur.schedule.length, ...cur }, reqOrigin);
     }
 
     if (req.method === 'POST' && pathname === '/api/schedule') {
@@ -727,19 +786,19 @@ const server = http.createServer(async (req, res) => {
       try {
         body = JSON.parse(raw.toString('utf8'));
       } catch {
-        return sendJson(res, 400, { ok: false, error: 'invalid json' });
+        return sendJson(res, 400, { ok: false, error: 'invalid json' }, reqOrigin);
       }
       const norm = normalizeSchedule(body && body.schedule);
-      if (!norm.ok) return sendJson(res, 400, { ok: false, error: norm.error });
+      if (!norm.ok) return sendJson(res, 400, { ok: false, error: norm.error }, reqOrigin);
       const saved = saveSchedule(norm.schedule);
       console.log('[schedule] saved', norm.schedule.length, 'มื้อ');
-      return sendJson(res, 200, { ok: true, count: norm.schedule.length, schedule: norm.schedule, updatedAt: saved.updatedAt });
+      return sendJson(res, 200, { ok: true, count: norm.schedule.length, schedule: norm.schedule, updatedAt: saved.updatedAt }, reqOrigin);
     }
 
     if (req.method === 'POST' && pathname === '/api/schedule/reset') {
       const saved = saveSchedule(DEFAULT_SCHEDULE);
       console.log('[schedule] reset to default');
-      return sendJson(res, 200, { ok: true, count: DEFAULT_SCHEDULE.length, schedule: DEFAULT_SCHEDULE, updatedAt: saved.updatedAt });
+      return sendJson(res, 200, { ok: true, count: DEFAULT_SCHEDULE.length, schedule: DEFAULT_SCHEDULE, updatedAt: saved.updatedAt }, reqOrigin);
     }
 
     // รายงานเป็นไฟล์ CSV (เปิดใน Excel)
@@ -749,13 +808,15 @@ const server = http.createServer(async (req, res) => {
         parsed.query.from || fmtDate(new Date(Date.now() - 6 * 24 * 60 * 60 * 1000))
       );
       if (!parseDate(from) || !parseDate(to)) {
-        return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' });
+        return sendJson(res, 400, { error: 'รูปแบบวันที่ต้องเป็น YYYY-MM-DD' }, reqOrigin);
       }
-      const csv = reportCsv(reportFor(loadEvents(), from, to));
+      const events = await loadEvents();
+      const csv = reportCsv(reportFor(events, from, to));
       res.writeHead(200, {
         'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': `attachment; filename="medbox-${from}_${to}.csv"`,
         'Content-Length': Buffer.byteLength(csv),
+        'Access-Control-Allow-Origin': reqOrigin || '*',
       });
       return res.end(csv);
     }
@@ -763,13 +824,13 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/face/verify') {
       const img = await readBody(req);
       const file = path.join(FACES_DIR, `${Date.now()}.jpg`);
-      fs.writeFileSync(file, img);
+      await fs.writeFile(file, img);
       const savedAs = path.basename(file);
       console.log('[face] saved', file, img.length, 'bytes');
 
       // โหมดจำลองไว้ซ้อมระบบโดยไม่ต้องมีคนจริง: FACE_VERDICT=allow|deny
       if (FACE_VERDICT === 'allow' || FACE_VERDICT === 'deny') {
-        return sendJson(res, 200, { match: FACE_VERDICT === 'allow', source: 'env', savedAs });
+        return sendJson(res, 200, { match: FACE_VERDICT === 'allow', source: 'env', savedAs }, reqOrigin);
       }
 
       const result = await runRecognizer(['match', file]);
@@ -782,7 +843,7 @@ const server = http.createServer(async (req, res) => {
           detail: result.error,
           hint: 'ตรวจเครื่องมือด้วย: python3 scripts/face_recog.py selftest',
           savedAs,
-        });
+        }, reqOrigin);
       }
 
       console.log('[face]', result.match ? 'MATCH' : 'NO MATCH',
@@ -797,7 +858,7 @@ const server = http.createServer(async (req, res) => {
         enrolled: result.enrolled ?? null,
         source: 'lbph',
         savedAs,
-      });
+      }, reqOrigin);
     }
 
     if (req.method === 'POST' && pathname === '/api/face/enroll') {
@@ -806,22 +867,22 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, {
           error: 'ต้องระบุชื่อ',
           usage: 'POST /api/face/enroll?name=ยาย  (body = ภาพ JPEG)',
-        });
+        }, reqOrigin);
       }
       const img = await readBody(req);
-      if (!img.length) return sendJson(res, 400, { error: 'body ว่าง (ต้องส่งภาพ JPEG)' });
+      if (!img.length) return sendJson(res, 400, { error: 'body ว่าง (ต้องส่งภาพ JPEG)' }, reqOrigin);
 
       const tmp = path.join(FACES_DIR, `enroll-tmp-${Date.now()}.jpg`);
-      fs.writeFileSync(tmp, img);
+      await fs.writeFile(tmp, img);
       const result = await runRecognizer(['enroll', name, tmp]);
       if (result.ok === false) {
-        fs.rmSync(tmp, { force: true }); // เก็บเฉพาะภาพที่ใช้ลงทะเบียนได้
+        await fs.rm(tmp, { force: true }); // เก็บเฉพาะภาพที่ใช้ลงทะเบียนได้
         console.log('[face] enroll failed:', result.error);
-        return sendJson(res, 422, { ok: false, name, error: result.error });
+        return sendJson(res, 422, { ok: false, name, error: result.error }, reqOrigin);
       }
 
       const keep = path.join(FACES_DIR, `enroll-${result.name}-${Date.now()}.jpg`);
-      fs.renameSync(tmp, keep);
+      await fs.rename(tmp, keep);
       console.log('[face] enrolled', result.name, 'samples=' + result.samples);
       return sendJson(res, 201, {
         ok: true,
@@ -829,28 +890,28 @@ const server = http.createServer(async (req, res) => {
         samples: result.samples,
         facesInImage: result.facesInImage,
         savedAs: path.basename(keep),
-      });
+      }, reqOrigin);
     }
 
     if (req.method === 'GET' && pathname === '/api/face/enrolled') {
-      const people = enrolledPeople();
+      const people = await enrolledPeople();
       return sendJson(res, 200, {
         total: people.length,
         threshold: FACE_THRESHOLD,
         samples: people.reduce((sum, p) => sum + p.samples, 0),
         people,
-      });
+      }, reqOrigin);
     }
 
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      const events = loadEvents();
+      const events = await loadEvents();
       const html = dashboardHtml(summarize(events, todayStr()), events.slice(-30));
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
     }
 
     if (req.method === 'GET' && (pathname === '/enroll' || pathname === '/enroll.html')) {
-      const people = enrolledPeople();
+      const people = await enrolledPeople();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(enrollHtml(people, FACE_THRESHOLD));
     }
@@ -861,20 +922,53 @@ const server = http.createServer(async (req, res) => {
       const from = String(
         parsed.query.from || fmtDate(new Date(Date.now() - 6 * 24 * 60 * 60 * 1000))
       );
+      const events = await loadEvents();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(reportHtml(reportFor(loadEvents(), from, to)));
+      return res.end(reportHtml(reportFor(events, from, to)));
     }
 
     // หน้าปรับตารางยา (บันทึกฝั่งเซิร์ฟเวอร์ -> เครื่องดึงไปใช้ ไม่ต้องแฟลชใหม่)
     if (req.method === 'GET' && pathname === '/schedule') {
-      const cur = readSchedule();
+      const cur = await readSchedule();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(scheduleHtml(cur, nextDose(cur.schedule)));
     }
 
+    // Local logs from ESP8266 (offline fallback)
+    if (req.method === 'GET' && pathname === '/api/local-logs') {
+      const limit = Math.min(Number(parsed.query.limit) || 100, 1000);
+      // Read local events file from device (if synced) or accept POST from device
+      // This endpoint is for the device to POST local logs, not GET
+      return sendJson(res, 405, { error: 'Use POST to send local logs from device' }, reqOrigin);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/local-logs') {
+      const raw = await readBody(req);
+      let events;
+      try {
+        events = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return sendJson(res, 400, { error: 'invalid json' }, reqOrigin);
+      }
+      if (!Array.isArray(events)) {
+        return sendJson(res, 400, { error: 'expected array of events' }, reqOrigin);
+      }
+      let count = 0;
+      for (const evt of events) {
+        if (evt && evt.type && evt.time) {
+          evt.receivedAt = new Date().toISOString();
+          await fs.appendFile(EVENTS_FILE, JSON.stringify(evt) + '\n');
+          count++;
+        }
+      }
+      await rotateEventsIfNeeded();
+      console.log('[local-logs] received', count, 'events from device');
+      return sendJson(res, 200, { ok: true, received: count }, reqOrigin);
+    }
+
     if (req.method === 'GET' && pathname === '/api/health') {
-      const people = enrolledPeople();
-      const sched = readSchedule();
+      const people = await enrolledPeople();
+      const sched = await readSchedule();
       return sendJson(res, 200, {
         ok: true,
         port: PORT,
@@ -882,32 +976,32 @@ const server = http.createServer(async (req, res) => {
         schedule: { count: sched.schedule.length, source: sched.source, updatedAt: sched.updatedAt },
         face: {
           recognizer: FACE_VERDICT ? `env:${FACE_VERDICT}` : 'lbph',
-          scriptFound: fs.existsSync(FACE_SCRIPT),
+          scriptFound: fssync.existsSync(FACE_SCRIPT),
           python: FACE_PYTHON,
           threshold: FACE_THRESHOLD,
           enrolled: people.length,
           samples: people.reduce((sum, p) => sum + p.samples, 0),
         },
-      });
+      }, reqOrigin);
     }
 
-    sendJson(res, 404, { error: 'not found' });
+    sendJson(res, 404, { error: 'not found' }, reqOrigin);
   } catch (err) {
     console.error('[error]', err.message);
-    sendJson(res, 500, { error: err.message });
+    sendJson(res, 500, { error: err.message }, reqOrigin);
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  const people = enrolledPeople();
+server.listen(PORT, '0.0.0.0', async () => {
+  const people = await enrolledPeople();
   console.log(`MedBox backend -> http://0.0.0.0:${PORT}`);
   console.log(`  events: ${EVENTS_FILE}`);
   console.log(`  faces : ${FACES_DIR}`);
   console.log(
-    `  face  : ${FACE_VERDICT ? 'env:' + FACE_VERDICT : 'lbph'} | script ${fs.existsSync(FACE_SCRIPT) ? 'ok' : 'MISSING'} | ` +
+    `  face  : ${FACE_VERDICT ? 'env:' + FACE_VERDICT : 'lbph'} | script ${fssync.existsSync(FACE_SCRIPT) ? 'ok' : 'MISSING'} | ` +
       `${people.length} คน (${people.reduce((s, p) => s + p.samples, 0)} รูป) | threshold ${FACE_THRESHOLD}`
   );
-  const sched = readSchedule();
+  const sched = await readSchedule();
   console.log(
     `  doses : ${sched.schedule.length} มื้อ/วัน (${sched.source}) -> แก้ได้ที่ http://<ip>:${PORT}/schedule`
   );
